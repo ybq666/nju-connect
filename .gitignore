@@ -1,0 +1,18 @@
+# 敏感凭证、会话缓存与运行态日志（严禁提交！）
+config.toml
+client_data.json
+client_data.json.*
+*.log
+*.log.*
+*.bak
+__pycache__/
+
+# 本机私人交接备忘（开源文档统一位于 README.md 与 docs/）
+HANDOFF.md
+
+# 编译产物与第三方上游二进制（统一通过 GitHub Release 分发或由 build.ps1 本地构建）
+NjuVpnTray.exe
+zju-connect.exe
+connect.exe
+dist/
+*.zip

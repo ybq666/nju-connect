@@ -1,0 +1,154 @@
+<div align="center">
+
+<img src="nju.ico" width="84" height="84" alt="NJU-Connect Logo" />
+
+# NJU-Connect · 南京大学校园网轻量级 VPN 客户端
+
+**零驱动 · 纯用户态 · 原生高颜值 GUI · 免频繁短信 · 与 Clash Verge TUN 完美共生**
+
+[![Release](https://img.shields.io/github/v/release/ybq666/nju-connect?color=7B2CBF&label=Release)](https://github.com/ybq666/nju-connect/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6)](#)
+[![Runtime](https://img.shields.io/badge/Dependencies-Zero%20(.NET%204.x%20Built--in)-22A06B)](#)
+[![Protocol](https://img.shields.io/badge/Protocol-Sangfor%20aTrust-6A1B9A)](#)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+</div>
+
+---
+
+## 为什么做 NJU-Connect？
+
+在校外访问南京大学校内资源（统一身份认证、网上办事大厅、图书馆/知网、内网 GitLab 以及课题组 GPU 算力集群等）时，官方深信服 `aTrust` 客户端存在诸多痛点。**NJU-Connect** 基于优秀的开源协议核心 [`zju-connect`](https://github.com/Mythologyli/zju-connect)，专为南京大学新版 aTrust 网关（`vpn.nju.edu.cn`）打造了**单文件原生 Windows 桌面控制面板与全自动保活自愈引擎（`NjuVpnTray.exe`）**：
+
+| 对比维度 | 官方深信服 aTrust 客户端 | NJU-Connect v2.1 |
+| :--- | :--- | :--- |
+| **系统侵入** | 强制安装虚拟网卡、WFP 过滤驱动（`aTrustNetflt_1`）及 7+ 常驻守护进程 | **零驱动、纯用户态、仅监听本地环回端口 (`127.0.0.1:1080/1081/1082`)** |
+| **与 Clash 共存** | 强占 `0.0.0.0/0` 全局路由，与 Clash TUN 严重冲突死锁 | **完美共生**：作为 Clash 专属内网 SOCKS5 上游节点，置顶进程防回环规则 |
+| **无 Clash 兜底** | 不支持局部代理分流 | **内置轻量 PAC 服务器 (`1082`)**：Clash 运行时自动退让，关闭时自动接管 |
+| **频繁短信认证** | 后台常驻保活但高占用 | **自动 `trust-device` 设备授信 + 指纹固化 + HTTP 心跳**，实现跨周免短信 |
+| **长时间挂机假死** | — | **多维僵尸隧道自愈 + 阶梯退避看门狗 + 睡眠唤醒主动探活** |
+| **开发者友好度** | 黑盒不可集成 | 原生暴露标准 `SOCKS5 (1080)` / `HTTP (1081)`，直连 VS Code Remote SSH / CLI / Git |
+| **运行依赖与体积** | 200 MB+ 内存多进程 | 单文件原生 GUI 仅 **~128 KB**，零 Python/Node/PowerShell 依赖，内置 `.NET 4.x` 秒开 |
+
+---
+
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/assets/gui-launch.png" alt="启动与账号认证界面" /><br />
+      <sub><b>启动与账号配置</b>（支持记住凭据与密码显隐）</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/gui-connected.png" alt="已连接运行态" /><br />
+      <sub><b>已连接运行态</b>（实时内网 IP、分流模式与心跳）</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/assets/gui-sms.png" alt="短信二次验证高亮态" /><br />
+      <sub><b>短信二次验证</b>（自动唤醒高亮、默认附带 <code>$</code> 授信）</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 核心特性
+
+- **原生高颜值南大紫 GUI + 系统托盘常驻**：单文件 `NjuVpnTray.exe` 零外部依赖；支持高 DPI 锐利渲染、Windows 11 圆角阴影、单实例跨进程唤醒（已在后台运行时再次双击直接呼出主窗口）、以及开机 `--silent` 静默自启。
+- **内置短信验证与自动设备授信**：自动抓取手机号并高亮置顶验证码输入框；默认勾选自动附加 `$` 前缀，并在登录成功后异步调用 `zju-connect -trust-device` 登记服务端受信任终端。
+- **彻底隔离代理环境变量**：启动核心子进程与授信子进程前自动剥离 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`，杜绝 KeepAlive 心跳误绕本地 Clash (`7897`) 导致的死循环。
+- **防假死自愈 + 阶梯退避 + 睡眠唤醒探活**：
+  - 实时嗅探 `invalid SID` / `session expired` / 连续 3 次 KeepAlive 失败 / 连续 5 次无可用节点，毫秒级终结僵尸进程并无感重建；
+  - 断网/维护场景下看门狗按 `6s → 15s → 30s → 60s` 自动阶梯退避；
+  - 监听 `SystemEvents.PowerModeChanged`，电脑从休眠唤醒后主动经由 SOCKS5 探活，失效即刻自愈。
+- **内置零权限 PAC 服务器 (`127.0.0.1:1082`)**：基于纯用户态 `TcpListener` 实现（无需管理员 URLACL，支持 `GET`/`HEAD`），每 6 秒以 `< 1ms` 非阻塞 TCP 探测自动感知 Clash 状态并动态接管或退让。
+- **5 MB 自动日志轮转**：持久流写入 `vpn.log`（支持记事本实时打开查看），达 5 MB 自动归档至 `vpn.log.old`。
+
+---
+
+## 快速开始（3 步上手）
+
+### 第 1 步：准备程序文件
+
+1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases) 下载最新压缩包（含已编译的 `NjuVpnTray.exe`、配置模板、分流规则、Clash 脚本与一键工具），解压至任意不含中文空格的目录（如 `D:\nju-connect\`）；
+   > 也可以直接克隆本仓库后运行 [`build.ps1`](build.ps1)（调用 Windows 自带 `csc.exe`，1 秒本地编译生成 `NjuVpnTray.exe`）。
+2. 前往上游开源项目 [Mythologyli/zju-connect Releases](https://github.com/Mythologyli/zju-connect/releases) 下载 Windows `amd64` 版核心程序，将其重命名为 `zju-connect.exe` 并放入同一目录。
+
+### 第 2 步：启动并登录
+
+1. 双击运行 **`NjuVpnTray.exe`**（或复制 [`config.example.toml`](config.example.toml) 为 `config.toml` 后启动）；
+2. 在图形界面中输入你的**南大学工号**与**统一身份认证密码**，勾选「记住账号密码」，点击 **「立即连接 VPN」**；
+3. 首次在新设备登录时，界面会自动高亮「短信二次认证」卡片，输入手机收到的 6 位验证码并按 `Enter` 即可（默认自动登记为受信任设备，后续长期免短信）；
+4. 建议首次连接成功后，打开自动生成的 `client_data.json`，将其中的 `device_id` 复制写入 `config.toml` 的 `device_id = "..."` 以永久固化设备指纹。
+
+### 第 3 步：选择你的分流方式
+
+- **方式 A：配合 Clash Verge Rev / Mihomo（推荐）**
+  - 按 [Clash 深度联动指南](docs/CLASH_GUIDE.md) 导入 [`clash/nju-vpn-script.js`](clash/nju-vpn-script.js)；
+  - **关键**：必须保留规则最顶部的 `PROCESS-NAME,zju-connect.exe,DIRECT`，避免开启 TUN 模式时产生回环死循环。
+- **方式 B：不使用 Clash（开箱即用 PAC 自动分流）**
+  - 无需任何操作！`NjuVpnTray.exe` 检测到本机未运行 Clash (`7897`) 时，会自动通过内置 `127.0.0.1:1082/proxy.pac` 挂载系统 PAC 规则，实现校内走代理、公网直连。
+- **方式 C：VS Code Remote SSH / 终端直连**
+  - **SSH 穿透**：在 `~/.ssh/config` 中配置 `ProxyCommand connect.exe -S 127.0.0.1:1080 %h %p`（`connect.exe` 可用 Git Bash 自带的 `connect.exe` 或开源 `gotoh/ssh-connect`）；
+  - **终端 CLI**：临时设置 `$env:http_proxy="http://127.0.0.1:1081"; $env:https_proxy="http://127.0.0.1:1081"`。
+
+> **若本机开启了 Windows 公用防火墙导致连接 `127.0.0.1:1080/1081/1082` 超时**：以管理员身份运行一次 [`scripts/setup-firewall.ps1`](scripts/setup-firewall.ps1)，即可添加仅限 `127.0.0.1` 本机回环的最小权限放行规则（绝不对外网暴露端口）。
+
+---
+
+## 从源码编译
+
+无需安装 Visual Studio 或 .NET SDK，Windows 10/11 均自带 `.NET Framework 4.x csc.exe`：
+
+```powershell
+git clone https://github.com/ybq666/nju-connect.git
+cd nju-connect
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+编译完成后会在根目录生成单文件 `NjuVpnTray.exe`（自动嵌入 `nju.ico` 图标）。
+
+---
+
+## 项目结构
+
+```text
+nju-connect/
+├── NjuVpnTray.cs                 # 原生 C# WinForms GUI、托盘引擎、自愈看门狗与内置 PAC 服务完整源码
+├── build.ps1                     # 一键零依赖编译脚本（调用系统 csc.exe）
+├── config.example.toml           # 南京大学 vpn.nju.edu.cn 配置文件示例模板
+├── nju.pac                       # 独立 PAC 自动分流规则库
+├── clash/
+│   └── nju-vpn-script.js         # Clash Verge Rev / Mihomo 纯净版防回环预处理脚本
+├── scripts/
+│   └── setup-firewall.ps1        # 一键配置 127.0.0.1 最小权限防火墙回环放行脚本
+├── docs/
+│   ├── ARCHITECTURE.md           # 深度架构、防回环与自愈原理解析
+│   ├── CLASH_GUIDE.md            # Clash Verge Rev / Mihomo 联动配置完整手册
+│   ├── TROUBLESHOOTING.md        # 常见问题与真实踩坑排查大全
+│   ├── CHANGELOG.md              # 版本更新日志
+│   └── assets/                   # GUI 三态预览截图
+├── 一键连接南京大学VPN.bat        # 命令行调试直连入口（自动剥离代理环境变量）
+├── 停止VPN.bat                   # 一键彻底停止所有进程并还原 1082 PAC 注册表
+├── start_tray.vbs                # 兼容启动引导脚本
+├── 启动南大VPN托盘助手.vbs        # 双击快速启动入口
+├── nju.ico / tray_*.ico          # 应用与托盘状态图标
+└── LICENSE                       # MIT 开源许可证
+```
+
+---
+
+## 详细文档导航
+
+- [系统架构与核心机制详解](docs/ARCHITECTURE.md) — 深入解析设备授信、环境变量隔离、TUN 防回环、睡眠唤醒探活与内置 PAC 架构
+- [Clash Verge Rev / Mihomo 联动指南](docs/CLASH_GUIDE.md) — 预处理 JS 脚本与 UI YAML 模板配置详解
+- [故障排查与排坑手册](docs/TROUBLESHOOTING.md) — 公用防火墙回环拦截、TUN 路由风暴、1081 端口冲突、禁用官方 aTrust 驱动等完整排查方案
+- [更新日志 (CHANGELOG)](docs/CHANGELOG.md) — v1.0 至 v2.1 演进记录
+
+---
+
+## 致谢与免责声明
+
+- 本项目底层 aTrust/EasyConnect 用户态隧道核心依赖开源项目 [Mythologyli/zju-connect](https://github.com/Mythologyli/zju-connect)，特此致谢。
+- 本项目仅作为南京大学师生合法访问校内教学与科研资源的轻量级客户端外壳工具；请妥善保管本地 `config.toml` 与 `client_data.json`，切勿将其提交至任何公共代码仓库。

@@ -1,0 +1,2574 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.IO;
+using System.Media;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("NJU-Connect 南京大学校园网 VPN")]
+[assembly: AssemblyDescription("南京大学校园网轻量级 aTrust VPN 图形化客户端与 PAC 协同托盘")]
+[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyFileVersion("2.1.0.0")]
+
+namespace NjuVpnTray
+{
+    #region Windows 原生 API 与系统集成
+
+    internal static class Win32Native
+    {
+        [DllImport("wininet.dll", SetLastError = true)]
+        private static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern bool DestroyIcon(IntPtr handle);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        public static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("gdi32.dll", EntryPoint = "CreateRoundRectRgn")]
+        public static extern IntPtr CreateRoundRectRgn(int left, int top, int right, int bottom, int widthEllipse, int heightEllipse);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        public const int WM_NCLBUTTONDOWN = 0xA1;
+        public const int HT_CAPTION = 0x2;
+
+        public static void EnableHighDpi()
+        {
+            try { SetProcessDPIAware(); } catch { }
+        }
+
+        /// <summary>
+        /// Windows 11 原生系统圆角与阴影增强（在 Win10 下静默忽略）
+        /// </summary>
+        public static void TryEnableWin11RoundedCorners(IntPtr hwnd)
+        {
+            try
+            {
+                int pref = 2; // DWMWCP_ROUND
+                DwmSetWindowAttribute(hwnd, 33, ref pref, sizeof(int));
+            }
+            catch { }
+        }
+
+        public static void FlushWinINet()
+        {
+            try
+            {
+                InternetSetOption(IntPtr.Zero, 39, IntPtr.Zero, 0);
+                InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0);
+            }
+            catch { }
+        }
+
+        public static void CreateShortcut(string shortcutPath, string targetPath, string arguments, string workingDir, string iconLocation, string description)
+        {
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            if (shellType == null) return;
+            object shell = Activator.CreateInstance(shellType);
+            try
+            {
+                object sc = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { shortcutPath });
+                Type scType = sc.GetType();
+                scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { targetPath });
+                scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { arguments ?? "" });
+                scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { workingDir });
+                if (!string.IsNullOrEmpty(iconLocation))
+                {
+                    scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { iconLocation });
+                }
+                if (!string.IsNullOrEmpty(description))
+                {
+                    scType.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { description });
+                }
+                scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+            }
+            finally
+            {
+                try { Marshal.FinalReleaseComObject(shell); } catch { }
+            }
+        }
+
+        public static bool TestLocalPortOpen(int port, int timeoutMs)
+        {
+            Socket sock = null;
+            try
+            {
+                sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                sock.Blocking = false;
+                try
+                {
+                    sock.Connect(new IPEndPoint(IPAddress.Loopback, port));
+                }
+                catch (SocketException ex)
+                {
+                    if (ex.ErrorCode != 10035) return false;
+                }
+                bool writable = sock.Poll(timeoutMs * 1000, SelectMode.SelectWrite);
+                if (!writable) return false;
+                int soError = (int)sock.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Error);
+                return soError == 0;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (sock != null)
+                {
+                    try { sock.Close(); } catch { }
+                }
+            }
+        }
+
+        public static GraphicsPath CreateRoundedRectPath(Rectangle rect, int radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            int d = radius * 2;
+            if (d <= 0)
+            {
+                path.AddRectangle(rect);
+                return path;
+            }
+            if (d > rect.Width) d = rect.Width;
+            if (d > rect.Height) d = rect.Height;
+            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    #endregion
+
+    #region 配置文件安全读写 (config.toml)
+
+    internal sealed class VpnConfigData
+    {
+        public string Username = "";
+        public string Password = "";
+        public string ServerAddress = "vpn.nju.edu.cn";
+        public string SocksBind = "127.0.0.1:1080";
+        public string HttpBind = "127.0.0.1:1081";
+    }
+
+    internal static class ConfigHelper
+    {
+        private static string UnescapeToml(string val)
+        {
+            if (string.IsNullOrEmpty(val)) return "";
+            return val.Replace("\\\"", "\"").Replace("\\\\", "\\");
+        }
+
+        private static string EscapeToml(string val)
+        {
+            if (string.IsNullOrEmpty(val)) return "";
+            return val.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        }
+
+        private static string ExtractTomlString(string content, string key, string fallback)
+        {
+            Match m = Regex.Match(content, @"(?m)^\s*" + Regex.Escape(key) + @"\s*=\s*""((?:\\.|[^""\\])*)""");
+            return m.Success ? UnescapeToml(m.Groups[1].Value) : fallback;
+        }
+
+        private static string ReplaceOrInsertTomlString(string content, string key, string value)
+        {
+            string escaped = EscapeToml(value);
+            string pattern = @"(?m)^(\s*" + Regex.Escape(key) + @"\s*=\s*)""(?:\\.|[^""\\])*""";
+            if (Regex.IsMatch(content, pattern))
+            {
+                return Regex.Replace(content, pattern, m => m.Groups[1].Value + "\"" + escaped + "\"", RegexOptions.None);
+            }
+            return key + " = \"" + escaped + "\"\r\n" + content;
+        }
+
+        public static VpnConfigData Load(string configPath)
+        {
+            VpnConfigData data = new VpnConfigData();
+            try
+            {
+                if (File.Exists(configPath))
+                {
+                    string text = File.ReadAllText(configPath, Encoding.UTF8);
+                    data.Username = ExtractTomlString(text, "username", "");
+                    data.Password = ExtractTomlString(text, "password", "");
+                    data.ServerAddress = ExtractTomlString(text, "server_address", "vpn.nju.edu.cn");
+                    data.SocksBind = ExtractTomlString(text, "socks_bind", "127.0.0.1:1080");
+                    data.HttpBind = ExtractTomlString(text, "http_bind", "127.0.0.1:1081");
+                }
+            }
+            catch { }
+            return data;
+        }
+
+        public static void SaveCredentials(string configPath, string scriptDir, string username, string password)
+        {
+            string text;
+            if (File.Exists(configPath))
+            {
+                text = File.ReadAllText(configPath, Encoding.UTF8);
+                text = ReplaceOrInsertTomlString(text, "username", username);
+                text = ReplaceOrInsertTomlString(text, "password", password);
+            }
+            else
+            {
+                string clientDataPath = Path.Combine(scriptDir, "client_data.json").Replace("\\", "/");
+                text =
+                    "username = \"" + EscapeToml(username) + "\"\r\n" +
+                    "password = \"" + EscapeToml(password) + "\"\r\n\r\n" +
+                    "protocol = \"atrust\"\r\n" +
+                    "server_address = \"vpn.nju.edu.cn\"\r\n" +
+                    "server_port = 443\r\n" +
+                    "disable_zju_config = true\r\n" +
+                    "login_domain = \"openldap13924\"\r\n" +
+                    "auth_type = \"auth/psw\"\r\n\r\n" +
+                    "socks_bind = \"127.0.0.1:1080\"\r\n" +
+                    "http_bind = \"127.0.0.1:1081\"\r\n\r\n" +
+                    "client_data_file = \"" + clientDataPath + "\"\r\n" +
+                    "keep_alive_url = \"https://authserver.nju.edu.cn/authserver/favicon.ico\"\r\n";
+            }
+            File.WriteAllText(configPath, text, new UTF8Encoding(false));
+        }
+    }
+
+    #endregion
+
+    #region 内置 PAC 分发服务与 Clash 协同
+
+    internal sealed class PacServer : IDisposable
+    {
+        private const int PacPort = 1082;
+        private const string RegPath = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        private static readonly string PacUrl = "http://127.0.0.1:" + PacPort + "/proxy.pac";
+
+        private static readonly string FallbackPac =
+            "// 南京大学校网自动分流 PAC 脚本 (NJU Auto-PAC Fallback)\r\n" +
+            "function FindProxyForURL(url, host) {\r\n" +
+            "    var PROXY_NJU = \"PROXY 127.0.0.1:1081; SOCKS5 127.0.0.1:1080; SOCKS 127.0.0.1:1080; DIRECT\";\r\n" +
+            "    if (isPlainHostName(host) || shExpMatch(host, \"127.*\") || shExpMatch(host, \"localhost\") || shExpMatch(host, \"192.168.*\") || isInNet(host, \"192.168.0.0\", \"255.255.0.0\")) return \"DIRECT\";\r\n" +
+            "    if (shExpMatch(host, \"*lms.nju.edu.cn\") || shExpMatch(host, \"*lms-identity.nju.edu.cn\") || shExpMatch(host, \"*selearning.nju.edu.cn\") || shExpMatch(host, \"www.nju.edu.cn\") || shExpMatch(host, \"jw.nju.edu.cn\") || shExpMatch(host, \"grawww.nju.edu.cn\") || shExpMatch(host, \"news.nju.edu.cn\") || shExpMatch(host, \"admission.nju.edu.cn\") || shExpMatch(host, \"ztna.nju.edu.cn\") || shExpMatch(host, \"vpn.nju.edu.cn\") || isInNet(host, \"219.219.118.0\", \"255.255.255.0\") || isInNet(host, \"202.119.32.0\", \"255.255.224.0\")) return \"DIRECT\";\r\n" +
+            "    if (shExpMatch(host, \"172.1[6-9].*\") || shExpMatch(host, \"172.2[0-9].*\") || shExpMatch(host, \"172.3[0-1].*\") || shExpMatch(host, \"10.*\") || isInNet(host, \"172.16.0.0\", \"255.240.0.0\") || isInNet(host, \"10.0.0.0\", \"255.0.0.0\")) return PROXY_NJU;\r\n" +
+            "    if (shExpMatch(host, \"authserver.nju.edu.cn\") || shExpMatch(host, \"ehall.nju.edu.cn\") || shExpMatch(host, \"table.nju.edu.cn\") || shExpMatch(host, \"box.nju.edu.cn\") || shExpMatch(host, \"git.nju.edu.cn\") || shExpMatch(host, \"lib.nju.edu.cn\") || shExpMatch(host, \"nic.nju.edu.cn\") || shExpMatch(host, \"p.nju.edu.cn\")) return PROXY_NJU;\r\n" +
+            "    if (isInNet(host, \"210.28.0.0\", \"255.255.0.0\") || isInNet(host, \"114.212.0.0\", \"255.255.0.0\") || isInNet(host, \"219.219.112.0\", \"255.255.240.0\")) return PROXY_NJU;\r\n" +
+            "    if (shExpMatch(host, \"*.nju.edu.cn\")) return PROXY_NJU;\r\n" +
+            "    return \"DIRECT\";\r\n" +
+            "}\r\n";
+
+        private readonly string _pacFilePath;
+        private readonly Action<string> _logger;
+        private TcpListener _listener;
+        private Thread _acceptThread;
+        private volatile bool _running;
+        private bool _pacEnabledInReg;
+        private readonly object _regLock = new object();
+
+        public bool IsListening { get { return _running; } }
+
+        public PacServer(string pacFilePath, Action<string> logger)
+        {
+            _pacFilePath = pacFilePath;
+            _logger = logger;
+        }
+
+        public void Start()
+        {
+            if (_running) return;
+            try
+            {
+                _listener = new TcpListener(IPAddress.Loopback, PacPort);
+                _listener.Start(16);
+                _running = true;
+
+                _acceptThread = new Thread(AcceptLoop) { IsBackground = true, Name = "PacHttpServer" };
+                _acceptThread.Start();
+            }
+            catch (Exception ex)
+            {
+                _running = false;
+                if (_logger != null) _logger("[PAC] 监听 127.0.0.1:" + PacPort + " 失败: " + ex.Message);
+            }
+        }
+
+        private void AcceptLoop()
+        {
+            while (_running)
+            {
+                try
+                {
+                    TcpClient client = _listener.AcceptTcpClient();
+                    ThreadPool.QueueUserWorkItem(HandleClient, client);
+                }
+                catch
+                {
+                    if (!_running) break;
+                    Thread.Sleep(200);
+                }
+            }
+        }
+
+        private void HandleClient(object state)
+        {
+            using (TcpClient client = (TcpClient)state)
+            {
+                try
+                {
+                    client.ReceiveTimeout = 2000;
+                    client.SendTimeout = 2000;
+                    using (NetworkStream stream = client.GetStream())
+                    {
+                        byte[] buf = new byte[1024];
+                        int read = stream.Read(buf, 0, buf.Length);
+                        if (read <= 0) return;
+
+                        string reqLine = Encoding.ASCII.GetString(buf, 0, read);
+                        bool isHead = reqLine.StartsWith("HEAD ", StringComparison.OrdinalIgnoreCase);
+
+                        string content = LoadPacContent();
+                        byte[] bodyBytes = Encoding.UTF8.GetBytes(content);
+                        string header =
+                            "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\n" +
+                            "Cache-Control: no-cache, must-revalidate\r\n" +
+                            "Content-Length: " + bodyBytes.Length + "\r\n" +
+                            "Connection: close\r\n\r\n";
+
+                        byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+                        stream.Write(headerBytes, 0, headerBytes.Length);
+                        if (!isHead) stream.Write(bodyBytes, 0, bodyBytes.Length);
+                        stream.Flush();
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private string LoadPacContent()
+        {
+            try
+            {
+                if (File.Exists(_pacFilePath)) return File.ReadAllText(_pacFilePath, Encoding.UTF8);
+            }
+            catch { }
+            return FallbackPac;
+        }
+
+        public void SyncSystemProxy(bool vpnConnected, bool clashRunning)
+        {
+            bool shouldEnable = vpnConnected && !clashRunning && _running;
+            lock (_regLock)
+            {
+                if (shouldEnable == _pacEnabledInReg) return;
+                SetPacRegistry(shouldEnable);
+                _pacEnabledInReg = shouldEnable;
+            }
+        }
+
+        public void DisableSystemProxyForce()
+        {
+            lock (_regLock)
+            {
+                SetPacRegistry(false);
+                _pacEnabledInReg = false;
+            }
+        }
+
+        private void SetPacRegistry(bool enable)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RegPath, true))
+                {
+                    if (key == null) return;
+                    string current = key.GetValue("AutoConfigURL", "") as string ?? "";
+                    if (enable)
+                    {
+                        if (!string.Equals(current, PacUrl, StringComparison.OrdinalIgnoreCase))
+                        {
+                            key.SetValue("AutoConfigURL", PacUrl, RegistryValueKind.String);
+                            key.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+                            Win32Native.FlushWinINet();
+                            if (_logger != null) _logger("[PAC] Clash 未运行，已自动接管系统 PAC 分流: " + PacUrl);
+                        }
+                    }
+                    else if (current.IndexOf(":" + PacPort, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        try { key.DeleteValue("AutoConfigURL", false); }
+                        catch { key.SetValue("AutoConfigURL", "", RegistryValueKind.String); }
+                        Win32Native.FlushWinINet();
+                        if (_logger != null) _logger("[PAC] 已撤销系统 PAC 配置（让位给 Clash 或 VPN 已断开）。");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (_logger != null) _logger("[PAC] 更新系统代理注册表失败: " + ex.Message);
+            }
+        }
+
+        public void Dispose()
+        {
+            _running = false;
+            try { if (_listener != null) _listener.Stop(); } catch { }
+            DisableSystemProxyForce();
+        }
+    }
+
+    #endregion
+
+    #region VPN 核心控制器
+
+    internal sealed class VpnController : IDisposable
+    {
+        private const long MaxLogBytes = 5L * 1024L * 1024L;
+
+        private readonly string _scriptDir;
+        private readonly string _exePath;
+        private readonly string _configPath;
+        private readonly string _logPath;
+
+        private readonly object _procLock = new object();
+        private readonly object _logLock = new object();
+        private readonly object _trustLock = new object();
+        private readonly object _recentLock = new object();
+
+        private Process _process;
+        private StreamWriter _logWriter;
+        private int _logWriteCounter;
+        private readonly Queue<string> _recentLines = new Queue<string>();
+
+        private string _lastSmsNotice = "网关要求短信二次认证，请输入收到的 6 位短信验证码";
+        private volatile bool _awaitingSms;
+        private bool _deviceTrustChecked;
+        private volatile bool _isStopping;
+        private volatile bool _isConnected;
+        private volatile bool _hadKeepAliveOkThisRun;
+
+        private int _consecutiveKeepAliveFailures;
+        private int _consecutiveNoNodeFailures;
+        private DateTime _lastRestartTriggerTime = DateTime.MinValue;
+        private DateTime _lastKeepAliveOkTime = DateTime.MinValue;
+        private DateTime _connectedSince = DateTime.MinValue;
+        private int _consecutiveStartFailures;
+
+        public string AssignedIp { get; private set; }
+        public string BestNodeLatency { get; private set; }
+        public string LastAuthError { get; private set; }
+        public string LastSmsNotice { get { return _lastSmsNotice; } }
+        public bool AwaitingSms { get { return _awaitingSms; } }
+        public DateTime LastKeepAliveOkTime { get { return _lastKeepAliveOkTime; } }
+        public DateTime ConnectedSince { get { return _connectedSince; } }
+        public int ConsecutiveStartFailures { get { return _consecutiveStartFailures; } }
+
+        public event Action<string> SmsRequested;
+        public event Action<string> LogLineReceived;
+
+        public VpnController(string scriptDir, string exePath, string configPath, string logPath)
+        {
+            _scriptDir = scriptDir;
+            _exePath = exePath;
+            _configPath = configPath;
+            _logPath = logPath;
+            AssignedIp = "";
+            BestNodeLatency = "";
+            LastAuthError = "";
+        }
+
+        public bool IsRunning
+        {
+            get
+            {
+                lock (_procLock)
+                {
+                    try { return _process != null && !_process.HasExited; }
+                    catch { return false; }
+                }
+            }
+        }
+
+        public bool IsConnected { get { return IsRunning && _isConnected; } }
+
+        public void ResetBackoff()
+        {
+            _consecutiveStartFailures = 0;
+        }
+
+        public string[] GetRecentLogs()
+        {
+            lock (_recentLock)
+            {
+                return _recentLines.ToArray();
+            }
+        }
+
+        private void PushRecentLog(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line)) return;
+            lock (_recentLock)
+            {
+                _recentLines.Enqueue(line);
+                while (_recentLines.Count > 40) _recentLines.Dequeue();
+            }
+            Action<string> handler = LogLineReceived;
+            if (handler != null)
+            {
+                try { handler(line); } catch { }
+            }
+        }
+
+        private static void ClearProxyEnvironment(ProcessStartInfo psi)
+        {
+            string[] keys = new string[]
+            {
+                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY",
+                "http_proxy", "https_proxy", "all_proxy", "no_proxy", "ftp_proxy"
+            };
+            foreach (string key in keys)
+            {
+                try
+                {
+                    if (psi.EnvironmentVariables.ContainsKey(key))
+                    {
+                        psi.EnvironmentVariables.Remove(key);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private void EnsureLogWriterLocked()
+        {
+            if (_logWriter != null) return;
+            try
+            {
+                FileStream fs = new FileStream(_logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                _logWriter = new StreamWriter(fs, new UTF8Encoding(false)) { AutoFlush = true };
+            }
+            catch { }
+        }
+
+        private void CloseLogWriterLocked()
+        {
+            if (_logWriter != null)
+            {
+                try { _logWriter.Flush(); } catch { }
+                try { _logWriter.Dispose(); } catch { }
+                _logWriter = null;
+            }
+        }
+
+        private void RotateLogIfNeededLocked()
+        {
+            try
+            {
+                FileInfo fi = new FileInfo(_logPath);
+                if (fi.Exists && fi.Length >= MaxLogBytes)
+                {
+                    CloseLogWriterLocked();
+                    string oldPath = _logPath + ".old";
+                    try { if (File.Exists(oldPath)) File.Delete(oldPath); } catch { }
+                    File.Move(_logPath, oldPath);
+                    EnsureLogWriterLocked();
+                    if (_logWriter != null)
+                    {
+                        _logWriter.WriteLine("[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] [LogRotate] 日志文件超过 5MB，已自动归档至 " + Path.GetFileName(oldPath));
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public void Log(string text)
+        {
+            string formatted = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + text;
+            WriteRawLog(formatted);
+            PushRecentLog(formatted);
+        }
+
+        private void WriteRawLog(string line)
+        {
+            lock (_logLock)
+            {
+                try
+                {
+                    _logWriteCounter++;
+                    if (_logWriteCounter >= 200)
+                    {
+                        _logWriteCounter = 0;
+                        RotateLogIfNeededLocked();
+                    }
+                    EnsureLogWriterLocked();
+                    if (_logWriter != null) _logWriter.WriteLine(line);
+                }
+                catch
+                {
+                    CloseLogWriterLocked();
+                }
+            }
+        }
+
+        public void Start()
+        {
+            Stop();
+
+            lock (_logLock)
+            {
+                _logWriteCounter = 0;
+                RotateLogIfNeededLocked();
+            }
+
+            lock (_trustLock) { _deviceTrustChecked = false; }
+
+            _isStopping = false;
+            _isConnected = false;
+            _awaitingSms = false;
+            _hadKeepAliveOkThisRun = false;
+            _consecutiveKeepAliveFailures = 0;
+            _consecutiveNoNodeFailures = 0;
+            _connectedSince = DateTime.MinValue;
+            AssignedIp = "";
+            BestNodeLatency = "";
+            LastAuthError = "";
+
+            ProcessStartInfo psi = new ProcessStartInfo
+            {
+                FileName = _exePath,
+                Arguments = "--config \"" + _configPath + "\"",
+                WorkingDirectory = _scriptDir,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            ClearProxyEnvironment(psi);
+
+            Process proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            proc.OutputDataReceived += (s, e) => HandleOutput(e.Data);
+            proc.ErrorDataReceived += (s, e) => HandleOutput(e.Data);
+            proc.Exited += (s, e) =>
+            {
+                _isConnected = false;
+                _awaitingSms = false;
+                if (!_isStopping)
+                {
+                    if (!_hadKeepAliveOkThisRun) Interlocked.Increment(ref _consecutiveStartFailures);
+                    try { Log("[VpnController] zju-connect 进程已退出 (ExitCode=" + proc.ExitCode + ")"); } catch { }
+                }
+            };
+
+            lock (_procLock)
+            {
+                _process = proc;
+                _process.Start();
+                _process.BeginOutputReadLine();
+                _process.BeginErrorReadLine();
+            }
+        }
+
+        public void TriggerZombieRestart(string reason)
+        {
+            lock (_procLock)
+            {
+                if ((DateTime.Now - _lastRestartTriggerTime).TotalSeconds < 15) return;
+                _lastRestartTriggerTime = DateTime.Now;
+                _consecutiveKeepAliveFailures = 0;
+                _consecutiveNoNodeFailures = 0;
+                _isConnected = false;
+                _awaitingSms = false;
+
+                Log("[AutoHeal] 监测到隧道假死/认证失效 [" + reason + "]，正在终止僵尸进程以触发自动静默自愈...");
+                KillManagedAndOrphanLocked();
+            }
+        }
+
+        public void ProbeAfterResumeAsync()
+        {
+            Thread t = new Thread(() =>
+            {
+                try
+                {
+                    Log("[Power] 检测到系统唤醒，等待网络就绪后执行快速探活...");
+                    Thread.Sleep(3500);
+                    if (_isStopping || !IsRunning) return;
+
+                    bool ok = false;
+                    try
+                    {
+                        using (TcpClient c = new TcpClient())
+                        {
+                            IAsyncResult ar = c.BeginConnect(IPAddress.Loopback, 1080, null, null);
+                            if (ar.AsyncWaitHandle.WaitOne(3000))
+                            {
+                                c.EndConnect(ar);
+                                c.ReceiveTimeout = 6000;
+                                c.SendTimeout = 4000;
+                                using (NetworkStream ns = c.GetStream())
+                                {
+                                    ns.Write(new byte[] { 0x05, 0x01, 0x00 }, 0, 3);
+                                    byte[] authResp = new byte[2];
+                                    if (ns.Read(authResp, 0, 2) == 2 && authResp[0] == 0x05 && authResp[1] == 0x00)
+                                    {
+                                        byte[] hostBytes = Encoding.ASCII.GetBytes("authserver.nju.edu.cn");
+                                        byte[] req = new byte[4 + 1 + hostBytes.Length + 2];
+                                        req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x03;
+                                        req[4] = (byte)hostBytes.Length;
+                                        Buffer.BlockCopy(hostBytes, 0, req, 5, hostBytes.Length);
+                                        req[req.Length - 2] = 0x01;
+                                        req[req.Length - 1] = 0xBB;
+                                        ns.Write(req, 0, req.Length);
+
+                                        byte[] rep = new byte[10];
+                                        int n = ns.Read(rep, 0, rep.Length);
+                                        if (n >= 2 && rep[0] == 0x05 && rep[1] == 0x00) ok = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { ok = false; }
+
+                    if (ok) Log("[Power] 系统唤醒探活通过：VPN 隧道保持活跃。");
+                    else if (!_isStopping && IsRunning) TriggerZombieRestart("系统休眠唤醒后隧道探活失败");
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void HandleOutput(string line)
+        {
+            if (line == null) return;
+            WriteRawLog(line);
+
+            // 仅将关键状态日志推送至 UI 迷你日志栏（过滤高频普通连接行）
+            if (line.IndexOf("-> VPN", StringComparison.OrdinalIgnoreCase) < 0 &&
+                line.IndexOf("-> DIRECT", StringComparison.OrdinalIgnoreCase) < 0 &&
+                line.IndexOf("Register func", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                PushRecentLog(line);
+            }
+
+            // 抓取分配内网 IP
+            Match ipMatch = Regex.Match(line, @"Received IP:\s*([0-9\.]+)");
+            if (ipMatch.Success) AssignedIp = ipMatch.Groups[1].Value;
+
+            // 抓取最佳节点延迟
+            Match msMatch = Regex.Match(line, @"quality score\s+(\d+\s*ms)", RegexOptions.IgnoreCase);
+            if (msMatch.Success) BestNodeLatency = msMatch.Groups[1].Value;
+
+            // 抓取登录失败错误提示
+            if (line.IndexOf("Login error:", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0 && line.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("用户名或密码", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                LastAuthError = line;
+            }
+
+            // 短信发送提示抓取
+            if (line.IndexOf("验证码已发送", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("SMS message sent", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("valid:", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                Match m = Regex.Match(line, @"(验证码[^\r\n]+)");
+                if (m.Success) _lastSmsNotice = m.Groups[1].Value;
+            }
+
+            // 触发短信验证码输入
+            if (line.IndexOf("Please enter the SMS verification code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("SMS verification code", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                _awaitingSms = true;
+                try { SystemSounds.Asterisk.Play(); } catch { }
+                Action<string> smsHandler = SmsRequested;
+                if (smsHandler != null)
+                {
+                    try { smsHandler(_lastSmsNotice); } catch { }
+                }
+            }
+
+            // 隧道建立
+            if (line.IndexOf("VPN client started", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("SOCKS5 server listening", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                _isConnected = true;
+                _awaitingSms = false;
+                LastAuthError = "";
+                if (_connectedSince == DateTime.MinValue) _connectedSince = DateTime.Now;
+            }
+
+            // 心跳结果
+            if (line.IndexOf("KeepAlive: OK", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                _isConnected = true;
+                _awaitingSms = false;
+                _hadKeepAliveOkThisRun = true;
+                _consecutiveKeepAliveFailures = 0;
+                _consecutiveNoNodeFailures = 0;
+                _consecutiveStartFailures = 0;
+                _lastKeepAliveOkTime = DateTime.Now;
+                if (_connectedSince == DateTime.MinValue) _connectedSince = DateTime.Now;
+            }
+            else if (line.IndexOf("KeepAlive:", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                _consecutiveKeepAliveFailures++;
+                if (_consecutiveKeepAliveFailures >= 3)
+                {
+                    TriggerZombieRestart("心跳连续 " + _consecutiveKeepAliveFailures + " 次失败 (KeepAlive Failed/EOF)");
+                }
+            }
+
+            // 会话失效瞬时断言
+            if (line.IndexOf("invalid SID", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("tcp tunnel authentication failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("ticket not found", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("session expired", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                TriggerZombieRestart("服务端会话已注销/租期到期 (invalid SID/Session Expired)");
+            }
+
+            // 节点耗尽监测
+            if (line.IndexOf("no available aTrust node", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                _consecutiveNoNodeFailures++;
+                if (_consecutiveNoNodeFailures >= 5)
+                {
+                    TriggerZombieRestart("连续 5 次无可用 aTrust 接入节点 (No Available Nodes)");
+                }
+            }
+
+            // 登录后自动异步设备授信
+            if (line.IndexOf("Client data saved to", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("VPN client started", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                AutoTrustDeviceAsync();
+            }
+        }
+
+        public bool SubmitSmsCode(string rawCode, bool trustDevice)
+        {
+            if (string.IsNullOrWhiteSpace(rawCode)) return false;
+            string code = rawCode.Trim();
+            if (trustDevice && !code.StartsWith("$")) code = "$" + code;
+
+            lock (_procLock)
+            {
+                try
+                {
+                    if (_process != null && !_process.HasExited)
+                    {
+                        _process.StandardInput.WriteLine(code);
+                        _process.StandardInput.Flush();
+                        _awaitingSms = false;
+                        lock (_trustLock) { _deviceTrustChecked = false; }
+                        Log("[SMS] 已提交短信验证码" + (trustDevice ? "（已附带 $ 受信任设备前缀）" : "") + "，等待网关校验...");
+                        return true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log("[SMS] 提交验证码失败: " + ex.Message);
+                }
+            }
+            return false;
+        }
+
+        public void AutoTrustDeviceAsync()
+        {
+            lock (_trustLock)
+            {
+                if (_deviceTrustChecked) return;
+                _deviceTrustChecked = true;
+            }
+
+            Thread t = new Thread(() =>
+            {
+                try
+                {
+                    Thread.Sleep(2000);
+                    RunTrustDevice();
+                }
+                catch (Exception ex)
+                {
+                    Log("[AutoTrust] 自动执行设备授信异常: " + ex.Message);
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        public string RunTrustDevice()
+        {
+            try
+            {
+                Log("[AutoTrust] 正在向 aTrust 网关校验并登记受信任设备 (trust-device)...");
+                ProcessStartInfo psi = new ProcessStartInfo
+                {
+                    FileName = _exePath,
+                    Arguments = "--config \"" + _configPath + "\" -trust-device",
+                    WorkingDirectory = _scriptDir,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                ClearProxyEnvironment(psi);
+
+                using (Process p = Process.Start(psi))
+                {
+                    string output = p.StandardOutput.ReadToEnd();
+                    string err = p.StandardError.ReadToEnd();
+                    p.WaitForExit(10000);
+
+                    string result = (output + "\n" + err).Trim();
+                    if (result.IndexOf("Device already trusted", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        Log("[AutoTrust] 校验通过：当前设备已登记在服务端受信任终端列表中，无需重复登记。");
+                    }
+                    else if (result.IndexOf("Device trusted successfully", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        Log("[AutoTrust] 登记成功：已成功将当前设备登记为服务端受信任终端（已生效免二次认证）！");
+                    }
+                    else
+                    {
+                        Log("[AutoTrust] 授信接口返回: " + result);
+                    }
+                    return result;
+                }
+            }
+            catch (Exception ex)
+            {
+                string errMsg = "[AutoTrust] 授信执行失败: " + ex.Message;
+                Log(errMsg);
+                return errMsg;
+            }
+        }
+
+        private void KillManagedAndOrphanLocked()
+        {
+            try
+            {
+                if (_process != null)
+                {
+                    try
+                    {
+                        if (!_process.HasExited)
+                        {
+                            _process.Kill();
+                            _process.WaitForExit(1000);
+                        }
+                    }
+                    catch { }
+                    try { _process.Dispose(); } catch { }
+                    _process = null;
+                }
+            }
+            catch { }
+
+            try
+            {
+                foreach (Process p in Process.GetProcessesByName("zju-connect"))
+                {
+                    try { p.Kill(); p.WaitForExit(500); } catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+        }
+
+        public void Stop()
+        {
+            _isStopping = true;
+            _isConnected = false;
+            _awaitingSms = false;
+            lock (_procLock) { KillManagedAndOrphanLocked(); }
+        }
+
+        public void Dispose()
+        {
+            Stop();
+            lock (_logLock) { CloseLogWriterLocked(); }
+        }
+    }
+
+    #endregion
+
+    #region 现代自绘 UI 控件（圆角卡片、圆角按钮、聚焦边框输入框）
+
+    internal sealed class RoundedCardPanel : Panel
+    {
+        public int CornerRadius { get; set; }
+        public Color CardBackColor { get; set; }
+        public Color BorderColor { get; set; }
+        public float BorderThickness { get; set; }
+
+        public RoundedCardPanel()
+        {
+            CornerRadius = 12;
+            CardBackColor = Color.White;
+            BorderColor = Color.FromArgb(228, 232, 240);
+            BorderThickness = 1f;
+            BackColor = Color.Transparent;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath path = Win32Native.CreateRoundedRectPath(rect, CornerRadius))
+            using (SolidBrush br = new SolidBrush(CardBackColor))
+            using (Pen pen = new Pen(BorderColor, BorderThickness))
+            {
+                e.Graphics.FillPath(br, path);
+                if (BorderThickness > 0) e.Graphics.DrawPath(pen, path);
+            }
+        }
+    }
+
+    internal sealed class ModernButton : Control
+    {
+        private bool _hover;
+        private bool _pressed;
+
+        public int CornerRadius { get; set; }
+        public Color NormalColor { get; set; }
+        public Color HoverColor { get; set; }
+        public Color PressedColor { get; set; }
+        public Color BorderColor { get; set; }
+        public bool IsOutlined { get; set; }
+
+        public ModernButton()
+        {
+            CornerRadius = 10;
+            NormalColor = Color.FromArgb(106, 27, 154);
+            HoverColor = Color.FromArgb(123, 44, 191);
+            PressedColor = Color.FromArgb(86, 20, 128);
+            BorderColor = Color.FromArgb(215, 220, 230);
+            ForeColor = Color.White;
+            Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _pressed = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { _pressed = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _pressed = false; Invalidate(); base.OnMouseUp(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+
+            Color fill = !Enabled ? Color.FromArgb(215, 218, 226)
+                       : _pressed ? PressedColor
+                       : _hover ? HoverColor
+                       : NormalColor;
+
+            Color textCol = !Enabled ? Color.FromArgb(145, 152, 165) : ForeColor;
+
+            using (GraphicsPath path = Win32Native.CreateRoundedRectPath(rect, CornerRadius))
+            using (SolidBrush br = new SolidBrush(fill))
+            {
+                e.Graphics.FillPath(br, path);
+                if (IsOutlined)
+                {
+                    using (Pen pen = new Pen(_hover ? Color.FromArgb(123, 44, 191) : BorderColor, 1f))
+                    {
+                        e.Graphics.DrawPath(pen, path);
+                    }
+                }
+            }
+
+            TextRenderer.DrawText(
+                e.Graphics,
+                Text,
+                Font,
+                rect,
+                textCol,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
+            );
+        }
+    }
+
+    internal sealed class ModernInputBox : Panel
+    {
+        private readonly TextBox _inner;
+        private readonly Label _btnEye;
+        private bool _focused;
+        private bool _isPassword;
+        private bool _passwordVisible;
+
+        public Color BorderNormal { get; set; }
+        public Color BorderFocused { get; set; }
+        public Color InnerBackColor { get; set; }
+
+        public TextBox InnerTextBox { get { return _inner; } }
+        public string Value
+        {
+            get { return _inner.Text; }
+            set { _inner.Text = value ?? ""; }
+        }
+
+        public ModernInputBox(bool isPassword, bool centerLarge)
+        {
+            _isPassword = isPassword;
+            BorderNormal = Color.FromArgb(218, 223, 232);
+            BorderFocused = Color.FromArgb(123, 44, 191);
+            InnerBackColor = Color.FromArgb(250, 251, 253);
+            BackColor = Color.Transparent;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
+
+            _inner = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                BackColor = InnerBackColor,
+                ForeColor = Color.FromArgb(31, 41, 55),
+                Font = centerLarge
+                    ? new Font("Consolas", 15f, FontStyle.Bold)
+                    : new Font("Microsoft YaHei UI", 10f, FontStyle.Regular),
+                TextAlign = centerLarge ? HorizontalAlignment.Center : HorizontalAlignment.Left,
+                UseSystemPasswordChar = isPassword
+            };
+
+            _inner.GotFocus += (s, e) => { _focused = true; _inner.BackColor = Color.White; Invalidate(); };
+            _inner.LostFocus += (s, e) => { _focused = false; _inner.BackColor = InnerBackColor; Invalidate(); };
+            Controls.Add(_inner);
+
+            if (isPassword)
+            {
+                _btnEye = new Label
+                {
+                    Text = "显示",
+                    AutoSize = false,
+                    Width = 42,
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular),
+                    ForeColor = Color.FromArgb(123, 44, 191),
+                    BackColor = Color.Transparent,
+                    Cursor = Cursors.Hand
+                };
+                _btnEye.Click += (s, e) =>
+                {
+                    _passwordVisible = !_passwordVisible;
+                    _inner.UseSystemPasswordChar = !_passwordVisible;
+                    _btnEye.Text = _passwordVisible ? "隐藏" : "显示";
+                };
+                Controls.Add(_btnEye);
+            }
+
+            Height = centerLarge ? 42 : 38;
+            LayoutInner();
+        }
+
+        protected override void OnResize(EventArgs eventargs)
+        {
+            base.OnResize(eventargs);
+            LayoutInner();
+        }
+
+        private void LayoutInner()
+        {
+            if (_inner == null) return;
+            int rightPad = _btnEye != null ? 48 : 12;
+            int top = Math.Max(6, (Height - _inner.PreferredHeight) / 2);
+            _inner.SetBounds(12, top, Math.Max(40, Width - 12 - rightPad), _inner.PreferredHeight);
+            if (_btnEye != null)
+            {
+                _btnEye.SetBounds(Width - 46, 2, 42, Height - 4);
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            Color bg = _focused ? Color.White : InnerBackColor;
+            Color bd = _focused ? BorderFocused : BorderNormal;
+            float bw = _focused ? 1.6f : 1f;
+
+            using (GraphicsPath path = Win32Native.CreateRoundedRectPath(rect, 9))
+            using (SolidBrush br = new SolidBrush(bg))
+            using (Pen pen = new Pen(bd, bw))
+            {
+                e.Graphics.FillPath(br, path);
+                e.Graphics.DrawPath(pen, path);
+            }
+        }
+    }
+
+    #endregion
+
+    #region 高颜值 GUI 启动与控制面板窗口
+
+    internal sealed class MainDashboardForm : Form
+    {
+        private readonly TrayAppContext _app;
+        private readonly string _scriptDir;
+        private readonly string _configPath;
+
+        // 顶部状态元素
+        private Panel _headerPanel;
+        private RoundedCardPanel _statusPill;
+        private Label _lblStatusDot;
+        private Label _lblStatusText;
+        private Label _lblMetaInfo;
+
+        // 账号认证卡片
+        private ModernInputBox _inputUser;
+        private ModernInputBox _inputPass;
+        private CheckBox _chkRemember;
+        private CheckBox _chkAutoStart;
+
+        // 短信验证卡片
+        private RoundedCardPanel _smsCard;
+        private Label _lblSmsTitle;
+        private Label _lblSmsHint;
+        private ModernInputBox _inputSms;
+        private ModernButton _btnSubmitSms;
+        private CheckBox _chkTrustSms;
+
+        // 主操作按钮与迷你日志
+        private ModernButton _btnPrimary;
+        private ModernButton _btnReconnect;
+        private ModernButton _btnTrust;
+        private ModernButton _btnLog;
+        private Label _lblMiniLog;
+
+        private bool _lastSmsHighlight;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW 柔和窗口阴影
+                return cp;
+            }
+        }
+
+        public MainDashboardForm(TrayAppContext app, string scriptDir, string configPath)
+        {
+            _app = app;
+            _scriptDir = scriptDir;
+            _configPath = configPath;
+
+            Text = "南京大学校园网 VPN (NJU-Connect)";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(440, 626);
+            BackColor = Color.FromArgb(245, 246, 250);
+            DoubleBuffered = true;
+            Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular);
+
+            try
+            {
+                string icoPath = Path.Combine(scriptDir, "nju.ico");
+                if (File.Exists(icoPath)) Icon = new Icon(icoPath);
+            }
+            catch { }
+
+            BuildUi();
+            LoadConfigToUi();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Win32Native.TryEnableWin11RoundedCorners(Handle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            // 绘制极细外边框增强窗口精致感
+            using (Pen p = new Pen(Color.FromArgb(215, 219, 232), 1f))
+            {
+                e.Graphics.DrawRectangle(p, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+            }
+        }
+
+        private void BuildUi()
+        {
+            int pad = 20;
+            int cardW = ClientSize.Width - pad * 2;
+
+            // ==================== 1. 顶部南大紫渐变品牌区 ====================
+            _headerPanel = new Panel
+            {
+                Left = 0,
+                Top = 0,
+                Width = ClientSize.Width,
+                Height = 132
+            };
+            _headerPanel.Paint += OnHeaderPaint;
+            _headerPanel.MouseDown += OnDragWindowMouseDown;
+            Controls.Add(_headerPanel);
+
+            // 右上角极简窗口控制按钮（最小化到托盘 / 隐藏）
+            Label btnMin = CreateHeaderButton("—", ClientSize.Width - 76, 10, "最小化到任务栏托盘");
+            btnMin.Click += (s, e) => HideToTray();
+            _headerPanel.Controls.Add(btnMin);
+
+            Label btnClose = CreateHeaderButton("✕", ClientSize.Width - 40, 10, "隐藏到托盘后台运行");
+            btnClose.Click += (s, e) => HideToTray();
+            _headerPanel.Controls.Add(btnClose);
+
+            // 品牌标题
+            Label lblTitle = new Label
+            {
+                Text = "南京大学校园网 VPN",
+                Left = 74,
+                Top = 20,
+                Width = 270,
+                Height = 28,
+                Font = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold),
+                ForeColor = Color.White,
+                BackColor = Color.Transparent
+            };
+            lblTitle.MouseDown += OnDragWindowMouseDown;
+            _headerPanel.Controls.Add(lblTitle);
+
+            Label lblSub = new Label
+            {
+                Text = "NJU-Connect v2.1  ·  aTrust 轻量零驱动通道",
+                Left = 75,
+                Top = 50,
+                Width = 310,
+                Height = 20,
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(230, 214, 248),
+                BackColor = Color.Transparent
+            };
+            lblSub.MouseDown += OnDragWindowMouseDown;
+            _headerPanel.Controls.Add(lblSub);
+
+            // 顶部悬浮状态胶囊条
+            _statusPill = new RoundedCardPanel
+            {
+                Left = pad,
+                Top = 82,
+                Width = cardW,
+                Height = 36,
+                CornerRadius = 10,
+                CardBackColor = Color.FromArgb(255, 255, 255),
+                BorderColor = Color.FromArgb(230, 224, 242),
+                BorderThickness = 1f
+            };
+            _headerPanel.Controls.Add(_statusPill);
+
+            _lblStatusDot = new Label
+            {
+                Text = "●",
+                Left = 12,
+                Top = 8,
+                Width = 18,
+                Height = 20,
+                Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(148, 163, 184),
+                BackColor = Color.Transparent
+            };
+            _statusPill.Controls.Add(_lblStatusDot);
+
+            _lblStatusText = new Label
+            {
+                Text = "未连接",
+                Left = 30,
+                Top = 8,
+                Width = 136,
+                Height = 20,
+                Font = new Font("Microsoft YaHei UI", 9.3f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(51, 65, 85),
+                BackColor = Color.Transparent
+            };
+            _statusPill.Controls.Add(_lblStatusText);
+
+            _lblMetaInfo = new Label
+            {
+                Text = "SOCKS5 :1080 | HTTP :1081",
+                Left = 166,
+                Top = 8,
+                Width = cardW - 178,
+                Height = 20,
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleRight,
+                Font = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(100, 116, 139),
+                BackColor = Color.Transparent
+            };
+            _statusPill.Controls.Add(_lblMetaInfo);
+
+            // ==================== 2. 统一身份认证卡片 ====================
+            RoundedCardPanel authCard = new RoundedCardPanel
+            {
+                Left = pad,
+                Top = 148,
+                Width = cardW,
+                Height = 204
+            };
+            Controls.Add(authCard);
+
+            Label lblAuthTitle = new Label
+            {
+                Text = "统一身份认证账号",
+                Left = 18,
+                Top = 14,
+                Width = 200,
+                Height = 22,
+                Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(30, 41, 59),
+                BackColor = Color.Transparent
+            };
+            authCard.Controls.Add(lblAuthTitle);
+
+            Label lblGatewayBadge = new Label
+            {
+                Text = "vpn.nju.edu.cn",
+                Left = cardW - 140,
+                Top = 16,
+                Width = 122,
+                Height = 18,
+                TextAlign = ContentAlignment.MiddleRight,
+                Font = new Font("Consolas", 8.5f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(123, 44, 191),
+                BackColor = Color.Transparent
+            };
+            authCard.Controls.Add(lblGatewayBadge);
+
+            Label lblUser = new Label
+            {
+                Text = "学工号",
+                Left = 18,
+                Top = 44,
+                Width = 100,
+                Height = 18,
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(100, 116, 139),
+                BackColor = Color.Transparent
+            };
+            authCard.Controls.Add(lblUser);
+
+            _inputUser = new ModernInputBox(false, false)
+            {
+                Left = 18,
+                Top = 64,
+                Width = cardW - 36
+            };
+            authCard.Controls.Add(_inputUser);
+
+            Label lblPass = new Label
+            {
+                Text = "密码",
+                Left = 18,
+                Top = 108,
+                Width = 100,
+                Height = 18,
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(100, 116, 139),
+                BackColor = Color.Transparent
+            };
+            authCard.Controls.Add(lblPass);
+
+            _inputPass = new ModernInputBox(true, false)
+            {
+                Left = 18,
+                Top = 128,
+                Width = cardW - 36
+            };
+            _inputPass.InnerTextBox.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    HandlePrimaryAction();
+                }
+            };
+            authCard.Controls.Add(_inputPass);
+
+            _chkRemember = new CheckBox
+            {
+                Text = "记住账号密码 (config.toml)",
+                Left = 18,
+                Top = 172,
+                Width = 215,
+                Height = 22,
+                Checked = true,
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(71, 85, 105),
+                BackColor = Color.Transparent
+            };
+            authCard.Controls.Add(_chkRemember);
+
+            _chkAutoStart = new CheckBox
+            {
+                Text = "开机静默自启",
+                Left = cardW - 130,
+                Top = 172,
+                Width = 115,
+                Height = 22,
+                Checked = _app.IsAutoStartEnabled(),
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(71, 85, 105),
+                BackColor = Color.Transparent
+            };
+            _chkAutoStart.Click += (s, e) => _app.SetAutoStart(_chkAutoStart.Checked);
+            authCard.Controls.Add(_chkAutoStart);
+
+            // ==================== 3. 内嵌短信二次验证卡片 ====================
+            _smsCard = new RoundedCardPanel
+            {
+                Left = pad,
+                Top = 364,
+                Width = cardW,
+                Height = 128
+            };
+            Controls.Add(_smsCard);
+
+            _lblSmsTitle = new Label
+            {
+                Text = "短信二次认证",
+                Left = 18,
+                Top = 12,
+                Width = 180,
+                Height = 20,
+                Font = new Font("Microsoft YaHei UI", 9.8f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(30, 41, 59),
+                BackColor = Color.Transparent
+            };
+            _smsCard.Controls.Add(_lblSmsTitle);
+
+            _lblSmsHint = new Label
+            {
+                Text = "设备已授信时通常自动免短信；若触发验证将自动弹窗聚焦此处",
+                Left = 18,
+                Top = 34,
+                Width = cardW - 36,
+                Height = 18,
+                Font = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(100, 116, 139),
+                BackColor = Color.Transparent
+            };
+            _smsCard.Controls.Add(_lblSmsHint);
+
+            _inputSms = new ModernInputBox(false, true)
+            {
+                Left = 18,
+                Top = 56,
+                Width = cardW - 146,
+                Height = 40
+            };
+            _inputSms.InnerTextBox.MaxLength = 10;
+            _inputSms.InnerTextBox.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    SubmitSmsFromUi();
+                }
+            };
+            _smsCard.Controls.Add(_inputSms);
+
+            _btnSubmitSms = new ModernButton
+            {
+                Text = "提交验证",
+                Left = cardW - 118,
+                Top = 56,
+                Width = 100,
+                Height = 40,
+                CornerRadius = 9,
+                IsOutlined = true,
+                NormalColor = Color.FromArgb(248, 250, 252),
+                HoverColor = Color.FromArgb(243, 236, 252),
+                PressedColor = Color.FromArgb(233, 218, 250),
+                ForeColor = Color.FromArgb(100, 116, 139),
+                Font = new Font("Microsoft YaHei UI", 9.3f, FontStyle.Bold)
+            };
+            _btnSubmitSms.Click += (s, e) => SubmitSmsFromUi();
+            _smsCard.Controls.Add(_btnSubmitSms);
+
+            _chkTrustSms = new CheckBox
+            {
+                Text = "提交时登记为受信任设备（自动附加 $ 前缀，后续免短信）",
+                Left = 18,
+                Top = 101,
+                Width = cardW - 36,
+                Height = 20,
+                Checked = true,
+                Font = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(71, 85, 105),
+                BackColor = Color.Transparent
+            };
+            _smsCard.Controls.Add(_chkTrustSms);
+
+            // ==================== 4. 底部操作按钮组 ====================
+            _btnPrimary = new ModernButton
+            {
+                Text = "立即连接 VPN",
+                Left = pad,
+                Top = 504,
+                Width = 176,
+                Height = 42,
+                CornerRadius = 10,
+                Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold)
+            };
+            _btnPrimary.Click += (s, e) => HandlePrimaryAction();
+            Controls.Add(_btnPrimary);
+
+            _btnReconnect = CreateSecondaryButton("重连", pad + 186, 504, 66);
+            _btnReconnect.Click += (s, e) =>
+            {
+                if (!SaveFormCredentialsIfChecked()) return;
+                _app.ReconnectManual();
+            };
+            Controls.Add(_btnReconnect);
+
+            _btnTrust = CreateSecondaryButton("设备授信", pad + 260, 504, 78);
+            _btnTrust.Click += (s, e) => _app.CheckTrustDeviceAsync();
+            Controls.Add(_btnTrust);
+
+            _btnLog = CreateSecondaryButton("日志", pad + 346, 504, cardW - 346);
+            _btnLog.Click += (s, e) => _app.OpenLogFile();
+            Controls.Add(_btnLog);
+
+            // ==================== 5. 底部深色迷你实时动态栏 ====================
+            RoundedCardPanel logPanel = new RoundedCardPanel
+            {
+                Left = pad,
+                Top = 558,
+                Width = cardW,
+                Height = 52,
+                CornerRadius = 9,
+                CardBackColor = Color.FromArgb(30, 32, 46),
+                BorderColor = Color.FromArgb(49, 50, 68),
+                BorderThickness = 1f
+            };
+            Controls.Add(logPanel);
+
+            _lblMiniLog = new Label
+            {
+                Text = "就绪：等待连接指令...",
+                Left = 12,
+                Top = 9,
+                Width = cardW - 24,
+                Height = 34,
+                Font = new Font("Consolas", 8.2f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(166, 227, 161),
+                BackColor = Color.Transparent
+            };
+            logPanel.Controls.Add(_lblMiniLog);
+
+            // 首屏打开时不自动蓝底全选学工号输入框，保持界面清爽
+            Shown += (s, e) =>
+            {
+                if (!string.IsNullOrEmpty(_inputUser.Value) && !string.IsNullOrEmpty(_inputPass.Value))
+                {
+                    _inputUser.InnerTextBox.SelectionLength = 0;
+                    _btnPrimary.Focus();
+                }
+            };
+        }
+
+        private Label CreateHeaderButton(string glyph, int left, int top, string tooltip)
+        {
+            Label lbl = new Label
+            {
+                Text = glyph,
+                Left = left,
+                Top = top,
+                Width = 30,
+                Height = 26,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(235, 225, 250),
+                BackColor = Color.Transparent,
+                Cursor = Cursors.Hand
+            };
+            lbl.MouseEnter += (s, e) => lbl.BackColor = Color.FromArgb(45, 255, 255, 255);
+            lbl.MouseLeave += (s, e) => lbl.BackColor = Color.Transparent;
+            ToolTip tip = new ToolTip();
+            tip.SetToolTip(lbl, tooltip);
+            return lbl;
+        }
+
+        private ModernButton CreateSecondaryButton(string text, int left, int top, int width)
+        {
+            return new ModernButton
+            {
+                Text = text,
+                Left = left,
+                Top = top,
+                Width = width,
+                Height = 42,
+                CornerRadius = 10,
+                IsOutlined = true,
+                NormalColor = Color.White,
+                HoverColor = Color.FromArgb(245, 240, 255),
+                PressedColor = Color.FromArgb(235, 226, 252),
+                ForeColor = Color.FromArgb(51, 65, 85),
+                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Regular)
+            };
+        }
+
+        private void OnHeaderPaint(object sender, PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(0, 0, _headerPanel.Width, _headerPanel.Height);
+            using (LinearGradientBrush grad = new LinearGradientBrush(
+                rect,
+                Color.FromArgb(88, 28, 135),   // 深邃南大紫
+                Color.FromArgb(126, 34, 206),  // 现代亮紫
+                LinearGradientMode.ForwardDiagonal))
+            {
+                e.Graphics.FillRectangle(grad, rect);
+            }
+
+            // 装饰性柔和光晕圆弧
+            using (SolidBrush glow = new SolidBrush(Color.FromArgb(24, 255, 255, 255)))
+            {
+                e.Graphics.FillEllipse(glow, _headerPanel.Width - 130, -45, 170, 170);
+                e.Graphics.FillEllipse(glow, -40, 50, 120, 120);
+            }
+
+            // 左侧白色圆环底托 + 校徽绘制
+            Rectangle badgeRect = new Rectangle(20, 20, 44, 44);
+            using (SolidBrush whiteBg = new SolidBrush(Color.FromArgb(245, 255, 255, 255)))
+            {
+                e.Graphics.FillEllipse(whiteBg, badgeRect);
+            }
+            if (Icon != null)
+            {
+                try
+                {
+                    e.Graphics.DrawIcon(Icon, new Rectangle(26, 26, 32, 32));
+                }
+                catch { }
+            }
+        }
+
+        private void OnDragWindowMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                Win32Native.ReleaseCapture();
+                Win32Native.SendMessage(Handle, Win32Native.WM_NCLBUTTONDOWN, Win32Native.HT_CAPTION, 0);
+            }
+        }
+
+        public void LoadConfigToUi()
+        {
+            VpnConfigData cfg = ConfigHelper.Load(_configPath);
+            _inputUser.Value = cfg.Username;
+            _inputPass.Value = cfg.Password;
+            _chkAutoStart.Checked = _app.IsAutoStartEnabled();
+        }
+
+        private bool SaveFormCredentialsIfChecked()
+        {
+            string user = _inputUser.Value.Trim();
+            string pass = _inputPass.Value;
+            if (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(pass))
+            {
+                MessageBox.Show(this, "请先填写完整的南大统一身份认证学工号与密码。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                if (string.IsNullOrEmpty(user)) _inputUser.InnerTextBox.Focus();
+                else _inputPass.InnerTextBox.Focus();
+                return false;
+            }
+            if (_chkRemember.Checked)
+            {
+                try
+                {
+                    ConfigHelper.SaveCredentials(_configPath, _scriptDir, user, pass);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, "保存配置失败：" + ex.Message, "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void HandlePrimaryAction()
+        {
+            if (_app.IsVpnConnectedOrRunning())
+            {
+                _app.StopVpnFromUi();
+            }
+            else
+            {
+                if (!SaveFormCredentialsIfChecked()) return;
+                _app.StartVpnFromUi();
+            }
+        }
+
+        private void SubmitSmsFromUi()
+        {
+            string code = _inputSms.Value.Trim();
+            if (string.IsNullOrEmpty(code))
+            {
+                _inputSms.InnerTextBox.Focus();
+                return;
+            }
+            if (_app.SubmitSmsCodeFromUi(code, _chkTrustSms.Checked))
+            {
+                _inputSms.Value = "";
+                _lblSmsHint.Text = "验证码已提交，正在等待网关完成认证...";
+                _lblSmsHint.ForeColor = Color.FromArgb(123, 44, 191);
+            }
+            else
+            {
+                MessageBox.Show(this, "当前没有等待短信验证的 VPN 连接进程，请先点击「立即连接 VPN」。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+
+        public void FocusSmsPrompt(string noticeText)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<string>(FocusSmsPrompt), noticeText);
+                return;
+            }
+            BringToFrontAndShow();
+            if (!string.IsNullOrEmpty(noticeText))
+            {
+                _lblSmsHint.Text = noticeText;
+            }
+            SetSmsHighlight(true);
+            _inputSms.InnerTextBox.Focus();
+            _inputSms.InnerTextBox.SelectAll();
+        }
+
+        private void SetSmsHighlight(bool highlight)
+        {
+            if (_lastSmsHighlight == highlight) return;
+            _lastSmsHighlight = highlight;
+
+            if (highlight)
+            {
+                _smsCard.CardBackColor = Color.FromArgb(255, 251, 235);
+                _smsCard.BorderColor = Color.FromArgb(245, 158, 11);
+                _smsCard.BorderThickness = 1.6f;
+                _lblSmsTitle.Text = "● 等待输入短信验证码";
+                _lblSmsTitle.ForeColor = Color.FromArgb(180, 83, 9);
+                _lblSmsHint.ForeColor = Color.FromArgb(146, 64, 14);
+                _btnSubmitSms.IsOutlined = false;
+                _btnSubmitSms.NormalColor = Color.FromArgb(234, 88, 12);
+                _btnSubmitSms.HoverColor = Color.FromArgb(249, 115, 22);
+                _btnSubmitSms.PressedColor = Color.FromArgb(194, 65, 12);
+                _btnSubmitSms.ForeColor = Color.White;
+            }
+            else
+            {
+                _smsCard.CardBackColor = Color.White;
+                _smsCard.BorderColor = Color.FromArgb(228, 232, 240);
+                _smsCard.BorderThickness = 1f;
+                _lblSmsTitle.Text = "短信二次认证";
+                _lblSmsTitle.ForeColor = Color.FromArgb(30, 41, 59);
+                _lblSmsHint.Text = "设备已授信时通常自动免短信；若触发验证将自动弹窗聚焦此处";
+                _lblSmsHint.ForeColor = Color.FromArgb(100, 116, 139);
+                _btnSubmitSms.IsOutlined = true;
+                _btnSubmitSms.NormalColor = Color.FromArgb(248, 250, 252);
+                _btnSubmitSms.HoverColor = Color.FromArgb(243, 236, 252);
+                _btnSubmitSms.PressedColor = Color.FromArgb(233, 218, 250);
+                _btnSubmitSms.ForeColor = Color.FromArgb(100, 116, 139);
+            }
+            _smsCard.Invalidate();
+            _btnSubmitSms.Invalidate();
+        }
+
+        private static string TruncateVisualWidth(string s, int maxCols)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            int cols = 0;
+            StringBuilder sb = new StringBuilder();
+            foreach (char ch in s)
+            {
+                int w = ch > 127 ? 2 : 1;
+                if (cols + w > maxCols)
+                {
+                    sb.Append("...");
+                    break;
+                }
+                sb.Append(ch);
+                cols += w;
+            }
+            return sb.ToString();
+        }
+
+        public void RefreshDashboardState(bool connected, bool alive, bool awaitingSms, bool clashRunning, string ip, string latency, DateTime lastKeepAlive, string[] recentLogs)
+        {
+            if (IsDisposed) return;
+
+            // 状态胶囊更新
+            if (awaitingSms)
+            {
+                _lblStatusDot.ForeColor = Color.FromArgb(234, 88, 12);
+                _lblStatusText.Text = "等待短信验证";
+                _lblStatusText.ForeColor = Color.FromArgb(194, 65, 12);
+                _lblMetaInfo.Text = "请输入下方 6 位短信验证码";
+                SetSmsHighlight(true);
+            }
+            else if (connected)
+            {
+                _lblStatusDot.ForeColor = Color.FromArgb(22, 163, 74);
+                _lblStatusText.Text = "已连接 · 畅通";
+                _lblStatusText.ForeColor = Color.FromArgb(21, 128, 61);
+                string modeTag = clashRunning ? "Clash协同" : "PAC接管";
+                string ipTag = string.IsNullOrEmpty(ip) ? ":1080" : ip;
+                string kaTag = lastKeepAlive != DateTime.MinValue ? (" · " + lastKeepAlive.ToString("HH:mm:ss")) : "";
+                _lblMetaInfo.Text = ipTag + " · " + modeTag + kaTag;
+                SetSmsHighlight(false);
+            }
+            else if (alive)
+            {
+                _lblStatusDot.ForeColor = Color.FromArgb(123, 44, 191);
+                _lblStatusText.Text = "正在建立隧道...";
+                _lblStatusText.ForeColor = Color.FromArgb(106, 27, 154);
+                _lblMetaInfo.Text = "正在握手认证 vpn.nju.edu.cn";
+            }
+            else
+            {
+                _lblStatusDot.ForeColor = Color.FromArgb(148, 163, 184);
+                _lblStatusText.Text = "未连接";
+                _lblStatusText.ForeColor = Color.FromArgb(71, 85, 105);
+                _lblMetaInfo.Text = "SOCKS5 :1080 | HTTP :1081";
+                SetSmsHighlight(false);
+            }
+
+            // 主按钮状态切换
+            if (connected || alive)
+            {
+                _btnPrimary.Text = connected ? "断开 VPN 连接" : "取消连接";
+                _btnPrimary.NormalColor = Color.FromArgb(220, 38, 38);
+                _btnPrimary.HoverColor = Color.FromArgb(239, 68, 68);
+                _btnPrimary.PressedColor = Color.FromArgb(185, 28, 28);
+            }
+            else
+            {
+                _btnPrimary.Text = "立即连接 VPN";
+                _btnPrimary.NormalColor = Color.FromArgb(106, 27, 154);
+                _btnPrimary.HoverColor = Color.FromArgb(126, 34, 206);
+                _btnPrimary.PressedColor = Color.FromArgb(88, 28, 135);
+            }
+            _btnPrimary.Invalidate();
+
+            // 同步开机自启勾选
+            _chkAutoStart.Checked = _app.IsAutoStartEnabled();
+
+            // 刷新底部 2 行精简实时日志（按中英文视觉宽度精确截断，永不折行）
+            if (recentLogs != null && recentLogs.Length > 0)
+            {
+                int start = Math.Max(0, recentLogs.Length - 2);
+                StringBuilder sb = new StringBuilder();
+                for (int i = start; i < recentLogs.Length; i++)
+                {
+                    if (sb.Length > 0) sb.AppendLine();
+                    sb.Append(TruncateVisualWidth(recentLogs[i], 50));
+                }
+                _lblMiniLog.Text = sb.ToString();
+            }
+        }
+
+        public void BringToFrontAndShow()
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(BringToFrontAndShow));
+                return;
+            }
+            if (!Visible) Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            TopMost = true;
+            Activate();
+            Win32Native.SetForegroundWindow(Handle);
+            TopMost = false;
+        }
+
+        public void HideToTray()
+        {
+            Hide();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // 点击关闭默认隐藏到托盘后台保活，真正退出由托盘菜单触发
+            if (e.CloseReason == CloseReason.UserClosing && !_app.IsExiting)
+            {
+                e.Cancel = true;
+                HideToTray();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+    }
+
+    #endregion
+
+    #region 系统托盘上下文与跨实例唤醒主循环
+
+    internal sealed class TrayAppContext : ApplicationContext
+    {
+        private readonly string _scriptDir;
+        private readonly string _logPath;
+        private readonly string _configPath;
+        private readonly string _pacFilePath;
+        private readonly string _shortcutPath;
+
+        private readonly VpnController _vpn;
+        private readonly PacServer _pac;
+        private readonly MainDashboardForm _dashboard;
+        private readonly EventWaitHandle _showUiEvent;
+        private volatile bool _exiting;
+
+        private readonly Icon _iconConnected;
+        private readonly Icon _iconDisconnected;
+        private readonly Color _greenColor = Color.FromArgb(40, 167, 69);
+        private readonly Color _grayColor = Color.FromArgb(108, 117, 125);
+
+        private readonly NotifyIcon _notifyIcon;
+        private readonly ContextMenuStrip _menu;
+        private readonly ToolStripMenuItem _itemStatus;
+        private readonly ToolStripMenuItem _itemMode;
+        private readonly ToolStripMenuItem _itemHealth;
+        private readonly ToolStripMenuItem _itemToggle;
+        private readonly ToolStripMenuItem _itemAutoStart;
+        private readonly System.Windows.Forms.Timer _timer;
+
+        private bool _uiConnected;
+        private bool _userDisconnected;
+        private bool _clashRunning;
+        private int _offlineTicks;
+        private int _clashCheckTicks = 3;
+
+        public bool IsExiting { get { return _exiting; } }
+
+        public TrayAppContext(string scriptDir, bool silentStart, EventWaitHandle showUiEvent)
+        {
+            _scriptDir = scriptDir;
+            _showUiEvent = showUiEvent;
+            _logPath = Path.Combine(scriptDir, "vpn.log");
+            _configPath = Path.Combine(scriptDir, "config.toml");
+            _pacFilePath = Path.Combine(scriptDir, "nju.pac");
+            string exePath = Path.Combine(scriptDir, "zju-connect.exe");
+
+            string startupFolder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            _shortcutPath = Path.Combine(startupFolder, "NJU-Connect-Tray.lnk");
+
+            _iconConnected = LoadOrCreateIcon(Path.Combine(scriptDir, "tray_connected.ico"), _greenColor, "N");
+            _iconDisconnected = LoadOrCreateIcon(Path.Combine(scriptDir, "tray_disconnected.ico"), _grayColor, "N");
+
+            _vpn = new VpnController(scriptDir, exePath, _configPath, _logPath);
+            _pac = new PacServer(_pacFilePath, msg => _vpn.Log(msg));
+
+            _dashboard = new MainDashboardForm(this, scriptDir, _configPath);
+            _vpn.SmsRequested += notice => _dashboard.FocusSmsPrompt(notice);
+
+            // 托盘右键菜单
+            _menu = new ContextMenuStrip();
+
+            ToolStripMenuItem itemOpen = new ToolStripMenuItem("打开控制面板") { Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold) };
+            itemOpen.Click += (s, e) => _dashboard.BringToFrontAndShow();
+            _menu.Items.Add(itemOpen);
+            _menu.Items.Add(new ToolStripSeparator());
+
+            _itemStatus = new ToolStripMenuItem("状态: 初始化中...") { Enabled = false };
+            _itemMode = new ToolStripMenuItem("分流: 自动感应中...") { Enabled = false };
+            _itemHealth = new ToolStripMenuItem("心跳: 等待首次探测...") { Enabled = false };
+            _menu.Items.Add(_itemStatus);
+            _menu.Items.Add(_itemMode);
+            _menu.Items.Add(_itemHealth);
+            _menu.Items.Add(new ToolStripSeparator());
+
+            _itemToggle = new ToolStripMenuItem("断开 VPN");
+            _itemToggle.Click += (s, e) => ToggleConnection();
+            _menu.Items.Add(_itemToggle);
+
+            ToolStripMenuItem itemReconnect = new ToolStripMenuItem("重新连接 VPN");
+            itemReconnect.Click += (s, e) => ReconnectManual();
+            _menu.Items.Add(itemReconnect);
+
+            ToolStripMenuItem itemSms = new ToolStripMenuItem("输入短信验证码...");
+            itemSms.Click += (s, e) => _dashboard.FocusSmsPrompt(_vpn.LastSmsNotice);
+            _menu.Items.Add(itemSms);
+
+            ToolStripMenuItem itemTrust = new ToolStripMenuItem("检查/登记受信任设备 (trust-device)");
+            itemTrust.Click += (s, e) => CheckTrustDeviceAsync();
+            _menu.Items.Add(itemTrust);
+
+            _menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem itemLog = new ToolStripMenuItem("查看运行日志 (vpn.log)");
+            itemLog.Click += (s, e) => OpenLogFile();
+            _menu.Items.Add(itemLog);
+
+            ToolStripMenuItem itemConfig = new ToolStripMenuItem("编辑账号配置 (config.toml)");
+            itemConfig.Click += (s, e) => OpenTextFile(_configPath);
+            _menu.Items.Add(itemConfig);
+
+            ToolStripMenuItem itemPac = new ToolStripMenuItem("编辑分流规则 (nju.pac)");
+            itemPac.Click += (s, e) => OpenTextFile(_pacFilePath);
+            _menu.Items.Add(itemPac);
+
+            ToolStripMenuItem itemDir = new ToolStripMenuItem("打开程序目录");
+            itemDir.Click += (s, e) => { try { Process.Start("explorer.exe", "\"" + _scriptDir + "\""); } catch { } };
+            _menu.Items.Add(itemDir);
+
+            _menu.Items.Add(new ToolStripSeparator());
+
+            _itemAutoStart = new ToolStripMenuItem("开机静默自启") { Checked = IsAutoStartEnabled() };
+            _itemAutoStart.Click += (s, e) => SetAutoStart(!_itemAutoStart.Checked);
+            _menu.Items.Add(_itemAutoStart);
+
+            _menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem itemExit = new ToolStripMenuItem("彻底退出程序");
+            itemExit.Click += (s, e) => ExitApplication();
+            _menu.Items.Add(itemExit);
+
+            _notifyIcon = new NotifyIcon
+            {
+                Icon = _iconDisconnected,
+                Text = "南京大学校园网 VPN (初始化中...)",
+                ContextMenuStrip = _menu,
+                Visible = true
+            };
+            _notifyIcon.MouseClick += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left) _dashboard.BringToFrontAndShow();
+            };
+            _notifyIcon.DoubleClick += (s, e) => _dashboard.BringToFrontAndShow();
+
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            SystemEvents.SessionEnding += OnSessionEnding;
+
+            StartShowUiListener();
+            _pac.Start();
+
+            // 如果配置已有账号密码，自动开始连接；若未配置账号密码则停在启动页等待用户输入
+            VpnConfigData cfg = ConfigHelper.Load(_configPath);
+            bool hasCreds = !string.IsNullOrWhiteSpace(cfg.Username) && !string.IsNullOrEmpty(cfg.Password);
+            if (hasCreds)
+            {
+                StartVpnInternal();
+            }
+            else
+            {
+                _userDisconnected = true;
+            }
+
+            _timer = new System.Windows.Forms.Timer { Interval = 1500 };
+            _timer.Tick += OnTimerTick;
+            _timer.Start();
+
+            if (!silentStart || !hasCreds)
+            {
+                _dashboard.BringToFrontAndShow();
+            }
+            else
+            {
+                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.1 已在后台静默启动，正在建立隧道...", ToolTipIcon.Info);
+            }
+        }
+
+        private void StartShowUiListener()
+        {
+            if (_showUiEvent == null) return;
+            Thread t = new Thread(() =>
+            {
+                while (!_exiting)
+                {
+                    try
+                    {
+                        if (_showUiEvent.WaitOne(500))
+                        {
+                            if (!_exiting) _dashboard.BringToFrontAndShow();
+                        }
+                    }
+                    catch { break; }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private static Icon LoadOrCreateIcon(string icoPath, Color bgColor, string text)
+        {
+            try { if (File.Exists(icoPath)) return new Icon(icoPath, 32, 32); } catch { }
+            using (Bitmap bmp = new Bitmap(32, 32))
+            using (Graphics g = Graphics.FromImage(bmp))
+            using (SolidBrush bg = new SolidBrush(bgColor))
+            using (Pen pen = new Pen(Color.White, 1.5f))
+            using (Font font = new Font("Segoe UI", 13f, FontStyle.Bold))
+            using (SolidBrush fg = new SolidBrush(Color.White))
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.FillEllipse(bg, 2, 2, 28, 28);
+                g.DrawEllipse(pen, 2, 2, 28, 28);
+                g.DrawString(text, font, fg, new RectangleF(0, 0, 32, 32), sf);
+                IntPtr hIcon = bmp.GetHicon();
+                try { using (Icon tmp = Icon.FromHandle(hIcon)) return (Icon)tmp.Clone(); }
+                finally { Win32Native.DestroyIcon(hIcon); }
+            }
+        }
+
+        public bool IsVpnConnectedOrRunning() { return _vpn.IsConnected || _vpn.IsRunning; }
+        public bool IsAutoStartEnabled() { return File.Exists(_shortcutPath); }
+
+        public void SetAutoStart(bool enable)
+        {
+            try
+            {
+                if (enable)
+                {
+                    string selfExe = Assembly.GetExecutingAssembly().Location;
+                    string ico = Path.Combine(_scriptDir, "nju.ico") + ",0";
+                    // 开机自启默认带 --silent 参数静默常驻托盘
+                    Win32Native.CreateShortcut(_shortcutPath, selfExe, "--silent", _scriptDir, ico, "南京大学校园网 VPN 托盘助手 (开机静默自启)");
+                }
+                else if (File.Exists(_shortcutPath))
+                {
+                    File.Delete(_shortcutPath);
+                }
+                _itemAutoStart.Checked = enable;
+            }
+            catch (Exception ex)
+            {
+                _vpn.Log("[Tray] 设置开机自启失败: " + ex.Message);
+            }
+        }
+
+        public void OpenLogFile() { OpenTextFile(_logPath); }
+
+        private void OpenTextFile(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) File.WriteAllText(path, "", Encoding.UTF8);
+                Process.Start("notepad.exe", "\"" + path + "\"");
+            }
+            catch { }
+        }
+
+        public void StartVpnFromUi()
+        {
+            _vpn.ResetBackoff();
+            StartVpnInternal();
+        }
+
+        public void StopVpnFromUi()
+        {
+            StopVpnInternal(true);
+        }
+
+        public bool SubmitSmsCodeFromUi(string code, bool trust)
+        {
+            return _vpn.SubmitSmsCode(code, trust);
+        }
+
+        private void ShowBalloon(string title, string text, ToolTipIcon icon)
+        {
+            try { _notifyIcon.ShowBalloonTip(2500, title, text, icon); } catch { }
+        }
+
+        private void StartVpnInternal()
+        {
+            _userDisconnected = false;
+            _offlineTicks = 0;
+            if (!_vpn.IsRunning) _vpn.Start();
+        }
+
+        private void StopVpnInternal(bool isManual)
+        {
+            if (isManual) _userDisconnected = true;
+            _offlineTicks = 0;
+            _vpn.Stop();
+            _pac.SyncSystemProxy(false, _clashRunning);
+            UpdateTrayDisconnected();
+        }
+
+        private void ToggleConnection()
+        {
+            if (_uiConnected || _vpn.IsRunning) StopVpnInternal(true);
+            else { _vpn.ResetBackoff(); StartVpnInternal(); }
+        }
+
+        public void ReconnectManual()
+        {
+            _vpn.ResetBackoff();
+            _vpn.Log("[GUI] 用户触发重新连接 VPN...");
+            StopVpnInternal(false);
+            StartVpnInternal();
+        }
+
+        public void CheckTrustDeviceAsync()
+        {
+            ShowBalloon("南京大学校园网 VPN", "正在向 aTrust 网关校验设备授信状态...", ToolTipIcon.Info);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string res = _vpn.RunTrustDevice();
+                string tip = "设备校验完成，详见运行日志";
+                if (res.IndexOf("already trusted", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    tip = "校验通过：当前设备已在受信任终端列表中（免短信生效中）";
+                }
+                else if (res.IndexOf("trusted successfully", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    tip = "登记成功！已将本机登记为服务端受信任终端";
+                }
+                ShowBalloon("设备授信结果", tip, ToolTipIcon.Info);
+            });
+        }
+
+        private void UpdateTrayConnected()
+        {
+            if (!_uiConnected)
+            {
+                _uiConnected = true;
+                _notifyIcon.Icon = _iconConnected;
+                _notifyIcon.Text = "南京大学 VPN (已连接)\n1080(SOCKS5) / 1081(HTTP)";
+                _itemStatus.Text = "状态: 已连接 (127.0.0.1:1080)";
+                _itemStatus.ForeColor = _greenColor;
+                _itemToggle.Text = "断开 VPN";
+                ShowBalloon("南京大学校园网 VPN", "已连接成功！\n代理端口: 1080 (SOCKS5) / 1081 (HTTP)", ToolTipIcon.Info);
+            }
+        }
+
+        private void UpdateTrayDisconnected()
+        {
+            if (_uiConnected || _itemStatus.Text.IndexOf("未连接") < 0)
+            {
+                _uiConnected = false;
+                _notifyIcon.Icon = _iconDisconnected;
+                _notifyIcon.Text = _userDisconnected ? "南京大学 VPN (已断开)" : "南京大学 VPN (重连中...)";
+                _itemStatus.Text = _userDisconnected ? "状态: 未连接 (手动断开)" : "状态: 未连接";
+                _itemStatus.ForeColor = _grayColor;
+                _itemToggle.Text = "连接 VPN";
+            }
+        }
+
+        private int GetWatchdogThresholdTicks()
+        {
+            int fails = _vpn.ConsecutiveStartFailures;
+            if (fails <= 0) return 4;   // 6s (1.5s * 4)
+            if (fails == 1) return 10;  // 15s
+            if (fails == 2) return 20;  // 30s
+            return 40;                  // 60s
+        }
+
+        private void OnTimerTick(object sender, EventArgs e)
+        {
+            try
+            {
+                bool connected = _vpn.IsConnected;
+                bool alive = _vpn.IsRunning;
+
+                if (connected)
+                {
+                    _offlineTicks = 0;
+                    UpdateTrayConnected();
+                }
+                else
+                {
+                    UpdateTrayDisconnected();
+                    if (!_userDisconnected && !alive)
+                    {
+                        _offlineTicks++;
+                        int threshold = GetWatchdogThresholdTicks();
+                        if (_offlineTicks >= threshold)
+                        {
+                            _offlineTicks = 0;
+                            _vpn.Log("[Watchdog] 检测到 VPN 异常离线/未运行（退避 " + (int)(threshold * 1.5) + "s），正在自动拉起自愈...");
+                            StartVpnInternal();
+                        }
+                    }
+                    else
+                    {
+                        _offlineTicks = 0;
+                    }
+                }
+
+                // 每 6 秒探测一次 Clash(7897) 端口并同步 PAC 注册表状态
+                _clashCheckTicks++;
+                if (_clashCheckTicks >= 4)
+                {
+                    _clashCheckTicks = 0;
+                    _clashRunning = Win32Native.TestLocalPortOpen(7897, 80);
+                    _pac.SyncSystemProxy(connected, _clashRunning);
+                }
+
+                if (_clashRunning) _itemMode.Text = "分流: 智能协同 (Clash 主导)";
+                else if (connected) _itemMode.Text = "分流: 独立接管 (PAC 1082 生效)";
+                else _itemMode.Text = "分流: 待命中 (VPN 未连接)";
+
+                if (connected && _vpn.LastKeepAliveOkTime != DateTime.MinValue)
+                {
+                    _itemHealth.Text = "心跳: 正常 (" + _vpn.LastKeepAliveOkTime.ToString("HH:mm:ss") + ")";
+                }
+                else if (alive)
+                {
+                    _itemHealth.Text = _vpn.AwaitingSms ? "心跳: 等待短信验证码" : "心跳: 建立隧道中...";
+                }
+                else
+                {
+                    _itemHealth.Text = "心跳: 未运行";
+                }
+
+                // 刷新主面板 UI 状态
+                _dashboard.RefreshDashboardState(
+                    connected,
+                    alive,
+                    _vpn.AwaitingSms,
+                    _clashRunning,
+                    _vpn.AssignedIp,
+                    _vpn.BestNodeLatency,
+                    _vpn.LastKeepAliveOkTime,
+                    _vpn.GetRecentLogs()
+                );
+            }
+            catch (Exception ex)
+            {
+                _vpn.Log("[Tray] Timer 异常: " + ex.Message);
+            }
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume && !_userDisconnected)
+            {
+                if (_vpn.IsRunning) _vpn.ProbeAfterResumeAsync();
+                else
+                {
+                    _vpn.ResetBackoff();
+                    _vpn.Log("[Power] 系统唤醒时检测到 VPN 未运行，立即重连...");
+                    StartVpnInternal();
+                }
+            }
+        }
+
+        private void OnSessionEnding(object sender, SessionEndingEventArgs e)
+        {
+            CleanupBeforeExit();
+        }
+
+        private void CleanupBeforeExit()
+        {
+            _exiting = true;
+            try { SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
+            try { SystemEvents.SessionEnding -= OnSessionEnding; } catch { }
+            try { _timer.Stop(); _timer.Dispose(); } catch { }
+            try { _vpn.Dispose(); } catch { }
+            try { _pac.Dispose(); } catch { }
+            try { if (_dashboard != null && !_dashboard.IsDisposed) _dashboard.Close(); } catch { }
+            try { _notifyIcon.Visible = false; _notifyIcon.Dispose(); } catch { }
+            try { _iconConnected.Dispose(); } catch { }
+            try { _iconDisconnected.Dispose(); } catch { }
+        }
+
+        private void ExitApplication()
+        {
+            CleanupBeforeExit();
+            ExitThread();
+        }
+    }
+
+    internal static class Program
+    {
+        private const string MutexName = @"Global\NJU_CONNECT_TRAY_MUTEX";
+        private const string ShowUiEventName = @"Global\NJU_CONNECT_SHOW_UI_EVENT";
+
+        [STAThread]
+        private static void Main(string[] args)
+        {
+            Win32Native.EnableHighDpi();
+
+            bool silent = false;
+            if (args != null)
+            {
+                foreach (string a in args)
+                {
+                    if (string.Equals(a, "--silent", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(a, "-silent", StringComparison.OrdinalIgnoreCase))
+                    {
+                        silent = true;
+                    }
+                }
+            }
+
+            string exeDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            if (string.IsNullOrEmpty(exeDir)) exeDir = AppDomain.CurrentDomain.BaseDirectory;
+            Environment.CurrentDirectory = exeDir;
+
+            bool createdNew;
+            using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
+            {
+                if (!createdNew)
+                {
+                    // 已在后台运行时再次打开：直接唤醒现有实例的 GUI 控制面板
+                    if (!silent)
+                    {
+                        try
+                        {
+                            using (EventWaitHandle ev = EventWaitHandle.OpenExisting(ShowUiEventName))
+                            {
+                                ev.Set();
+                            }
+                        }
+                        catch { }
+                    }
+                    return;
+                }
+
+                using (EventWaitHandle showUiEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowUiEventName))
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                    Application.ThreadException += (s, e) =>
+                    {
+                        try { File.AppendAllText(Path.Combine(exeDir, "vpn.log"), "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] [UI-Exception] " + e.Exception + Environment.NewLine, Encoding.UTF8); } catch { }
+                    };
+                    AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+                    {
+                        try { File.AppendAllText(Path.Combine(exeDir, "vpn.log"), "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] [Fatal] " + e.ExceptionObject + Environment.NewLine, Encoding.UTF8); } catch { }
+                    };
+                    Application.Run(new TrayAppContext(exeDir, silent, showUiEvent));
+                }
+            }
+        }
+    }
+
+    #endregion
+}

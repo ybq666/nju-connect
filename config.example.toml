@@ -1,0 +1,28 @@
+# 南京大学校园网轻量级 VPN (NJU-Connect) 配置文件示例
+# 使用方法：复制本文件为同目录下的 config.toml，填入你的南大统一身份认证账号密码；
+# 或直接启动 NjuVpnTray.exe 在图形界面中输入并勾选「记住账号密码」自动生成。
+
+username = "你的南大学工号"
+password = "你的统一身份认证密码"
+
+# 南京大学新版 aTrust 网关固定参数（通常无需修改）
+protocol = "atrust"
+server_address = "vpn.nju.edu.cn"
+server_port = 443
+disable_zju_config = true
+login_domain = "openldap13924"
+auth_type = "auth/psw"
+
+# 本地代理监听端口
+socks_bind = "127.0.0.1:1080"
+http_bind = "127.0.0.1:1081"
+
+# 会话与设备授信凭据持久化路径（建议使用相对路径或实际绝对路径）
+client_data_file = "client_data.json"
+
+# 可选：首次短信登录成功并完成 trust-device 后，可将 client_data.json 中的 device_id 固化至此，
+# 防止长期离线会话过期重登时设备指纹漂移再次触发短信验证。
+# device_id = "在此填入你的32位十六进制device_id"
+
+# 隧道应用层心跳保活 URL（穿透南大统一身份认证服务，保持会话与隧道活跃）
+keep_alive_url = "https://authserver.nju.edu.cn/authserver/favicon.ico"
