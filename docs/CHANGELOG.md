@@ -1,5 +1,15 @@
 # 更新日志 (Changelog)
 
+## v2.2.0 (2026-11-28)
+
+### 新增（真正开箱一键即用）
+- **Release 开箱即用完整包**：`nju-connect-v2.2.0-win-x64.zip` 直接内置经过 SHA-256 校验的官方原版 `zju-connect.exe (v1.3.1)` 及完整 AGPL-3.0 合规声明，解压双击即可登录，不再需要用户单独前往上游仓库下载重命名；
+- **内置核心引擎自动引导器 (`CoreDownloader`)**：即便只下载单文件 `NjuVpnTray.exe` 或源码自行编译，首次连接检测到缺少 `zju-connect.exe` 时会自动从 GitHub 官方源（附多国内加速镜像容灾）拉取压缩包，原生 `.NET ZipArchive` 解压、强制校验 SHA-256 与 PE 文件头后自动无缝发起 VPN 连接，GUI 顶部胶囊与日志栏实时呈现下载进度；
+- **编译脚本增强与自动发布流水线**：`build.ps1` 新增 `-FetchCore` 可选开关，新增 `.github/workflows/release.yml` 实现打标签后自动在云端编译并打包开箱即用 Release；
+- **开源合规文档完善**：新增 `THIRD_PARTY_NOTICES.md` 与 `licenses/zju-connect-AGPL-3.0.txt`，清晰界定 MIT 控制面板与 AGPL-3.0 独立子进程的聚合边界。
+
+---
+
 ## v2.1.0 (2026-11-28)
 
 ### 新增

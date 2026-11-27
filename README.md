@@ -20,15 +20,16 @@
 
 在校外访问南京大学校内资源（统一身份认证、网上办事大厅、图书馆/知网、内网 GitLab 以及课题组 GPU 算力集群等）时，官方深信服 `aTrust` 客户端存在诸多痛点。**NJU-Connect** 基于优秀的开源协议核心 [`zju-connect`](https://github.com/Mythologyli/zju-connect)，专为南京大学新版 aTrust 网关（`vpn.nju.edu.cn`）打造了**单文件原生 Windows 桌面控制面板与全自动保活自愈引擎（`NjuVpnTray.exe`）**：
 
-| 对比维度 | 官方深信服 aTrust 客户端 | NJU-Connect v2.1 |
+| 对比维度 | 官方深信服 aTrust 客户端 | NJU-Connect v2.2 |
 | :--- | :--- | :--- |
+| **开箱体验** | 需下载百兆级安装程序、强制管理员权限安装驱动并重启 | **解压即用**：Release 完整包已内置官方核心；缺失核心时 GUI 自动拉取校验 |
 | **系统侵入** | 强制安装虚拟网卡、WFP 过滤驱动（`aTrustNetflt_1`）及 7+ 常驻守护进程 | **零驱动、纯用户态、仅监听本地环回端口 (`127.0.0.1:1080/1081/1082`)** |
 | **与 Clash 共存** | 强占 `0.0.0.0/0` 全局路由，与 Clash TUN 严重冲突死锁 | **完美共生**：作为 Clash 专属内网 SOCKS5 上游节点，置顶进程防回环规则 |
 | **无 Clash 兜底** | 不支持局部代理分流 | **内置轻量 PAC 服务器 (`1082`)**：Clash 运行时自动退让，关闭时自动接管 |
 | **频繁短信认证** | 后台常驻保活但高占用 | **自动 `trust-device` 设备授信 + 指纹固化 + HTTP 心跳**，实现跨周免短信 |
 | **长时间挂机假死** | — | **多维僵尸隧道自愈 + 阶梯退避看门狗 + 睡眠唤醒主动探活** |
 | **开发者友好度** | 黑盒不可集成 | 原生暴露标准 `SOCKS5 (1080)` / `HTTP (1081)`，直连 VS Code Remote SSH / CLI / Git |
-| **运行依赖与体积** | 200 MB+ 内存多进程 | 单文件原生 GUI 仅 **~128 KB**，零 Python/Node/PowerShell 依赖，内置 `.NET 4.x` 秒开 |
+| **运行依赖与体积** | 200 MB+ 内存多进程 | 单文件原生 GUI 仅 **~136 KB**，零 Python/Node/PowerShell 依赖，内置 `.NET 4.x` 秒开 |
 
 ---
 
@@ -55,6 +56,7 @@
 
 ## 核心特性
 
+- **开箱即用 + 核心自动引导（零手动下载）**：Release 完整压缩包已直接集成官方原版 `zju-connect.exe (v1.3.1)`；即便只下载单文件 `NjuVpnTray.exe` 或源码自行编译，首次连接时程序也会自动从官方源/多镜像容灾拉取核心引擎，并经 **SHA-256 强校验** 与原生内存解压后无缝连接。
 - **原生高颜值南大紫 GUI + 系统托盘常驻**：单文件 `NjuVpnTray.exe` 零外部依赖；支持高 DPI 锐利渲染、Windows 11 圆角阴影、单实例跨进程唤醒（已在后台运行时再次双击直接呼出主窗口）、以及开机 `--silent` 静默自启。
 - **内置短信验证与自动设备授信**：自动抓取手机号并高亮置顶验证码输入框；默认勾选自动附加 `$` 前缀，并在登录成功后异步调用 `zju-connect -trust-device` 登记服务端受信任终端。
 - **彻底隔离代理环境变量**：启动核心子进程与授信子进程前自动剥离 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`，杜绝 KeepAlive 心跳误绕本地 Clash (`7897`) 导致的死循环。
@@ -67,22 +69,21 @@
 
 ---
 
-## 快速开始（3 步上手）
+## 快速开始（真正开箱即用）
 
-### 第 1 步：准备程序文件
+### 第 1 步：下载解压，直接双击启动
 
-1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases) 下载最新压缩包（含已编译的 `NjuVpnTray.exe`、配置模板、分流规则、Clash 脚本与一键工具），解压至任意不含中文空格的目录（如 `D:\nju-connect\`）；
-   > 也可以直接克隆本仓库后运行 [`build.ps1`](build.ps1)（调用 Windows 自带 `csc.exe`，1 秒本地编译生成 `NjuVpnTray.exe`）。
-2. 前往上游开源项目 [Mythologyli/zju-connect Releases](https://github.com/Mythologyli/zju-connect/releases) 下载 Windows `amd64` 版核心程序，将其重命名为 `zju-connect.exe` 并放入同一目录。
+1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases/latest) 下载 **开箱即用完整包** `nju-connect-v2.2.0-win-x64.zip`（**已内置官方原版 `zju-connect.exe v1.3.1` 核心**、配置模板、分流规则、Clash 脚本与一键工具，**无需再去上游下载任何文件**）；
+2. 解压至任意不含中文空格的目录（如 `D:\nju-connect\`），直接双击运行 **`NjuVpnTray.exe`**；
+   > 💡 如果你是通过 `git clone` 自行编译，或只下载了单个 `NjuVpnTray.exe`，同样无需手动下载——首次点击「立即连接 VPN」时，程序会自动从上游拉取核心并通过 SHA-256 校验后自动连接！
 
-### 第 2 步：启动并登录
+### 第 2 步：输入账号登录（首次短信一次，后续免短信）
 
-1. 双击运行 **`NjuVpnTray.exe`**（或复制 [`config.example.toml`](config.example.toml) 为 `config.toml` 后启动）；
-2. 在图形界面中输入你的**南大学工号**与**统一身份认证密码**，勾选「记住账号密码」，点击 **「立即连接 VPN」**；
-3. 首次在新设备登录时，界面会自动高亮「短信二次认证」卡片，输入手机收到的 6 位验证码并按 `Enter` 即可（默认自动登记为受信任设备，后续长期免短信）；
-4. 建议首次连接成功后，打开自动生成的 `client_data.json`，将其中的 `device_id` 复制写入 `config.toml` 的 `device_id = "..."` 以永久固化设备指纹。
+1. 在图形界面中输入你的**南大学工号**与**统一身份认证密码**，勾选「记住账号密码」，点击 **「立即连接 VPN」**；
+2. 首次在新设备登录时，界面会自动高亮「短信二次认证」卡片，输入手机收到的 6 位验证码并按 `Enter` 即可（默认自动登记为受信任设备，后续长期免短信）；
+3. 建议首次连接成功后，打开自动生成的 `client_data.json`，将其中的 `device_id` 复制写入 `config.toml` 的 `device_id = "..."` 以永久固化设备指纹。
 
-### 第 3 步：选择你的分流方式
+### 第 3 步：按需选择分流方式（默认开箱自动生效）
 
 - **方式 A：配合 Clash Verge Rev / Mihomo（推荐）**
   - 按 [Clash 深度联动指南](docs/CLASH_GUIDE.md) 导入 [`clash/nju-vpn-script.js`](clash/nju-vpn-script.js)；
@@ -105,9 +106,11 @@
 git clone https://github.com/ybq666/nju-connect.git
 cd nju-connect
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+# 可选：附加 -FetchCore 参数可在编译时同步拉取并校验 zju-connect.exe
+# powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -FetchCore
 ```
 
-编译完成后会在根目录生成单文件 `NjuVpnTray.exe`（自动嵌入 `nju.ico` 图标）。
+编译完成后会在根目录生成单文件 `NjuVpnTray.exe`（自动嵌入 `nju.ico` 图标）；即使未附加 `-FetchCore`，首次运行 `NjuVpnTray.exe` 点击连接时也会自动拉取核心引擎。
 
 ---
 
@@ -115,14 +118,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 ```text
 nju-connect/
-├── NjuVpnTray.cs                 # 原生 C# WinForms GUI、托盘引擎、自愈看门狗与内置 PAC 服务完整源码
-├── build.ps1                     # 一键零依赖编译脚本（调用系统 csc.exe）
+├── NjuVpnTray.cs                 # 原生 C# WinForms GUI、托盘引擎、自动核心引导器与内置 PAC 服务源码
+├── build.ps1                     # 一键零依赖编译脚本（调用系统 csc.exe，支持 -FetchCore）
 ├── config.example.toml           # 南京大学 vpn.nju.edu.cn 配置文件示例模板
 ├── nju.pac                       # 独立 PAC 自动分流规则库
 ├── clash/
 │   └── nju-vpn-script.js         # Clash Verge Rev / Mihomo 纯净版防回环预处理脚本
 ├── scripts/
 │   └── setup-firewall.ps1        # 一键配置 127.0.0.1 最小权限防火墙回环放行脚本
+├── licenses/
+│   └── zju-connect-AGPL-3.0.txt  # 上游核心 zju-connect 完整开源许可证副本
+├── .github/workflows/
+│   └── release.yml               # GitHub Actions 自动编译与开箱包构建发布流水线
 ├── docs/
 │   ├── ARCHITECTURE.md           # 深度架构、防回环与自愈原理解析
 │   ├── CLASH_GUIDE.md            # Clash Verge Rev / Mihomo 联动配置完整手册
@@ -134,6 +141,7 @@ nju-connect/
 ├── start_tray.vbs                # 兼容启动引导脚本
 ├── 启动南大VPN托盘助手.vbs        # 双击快速启动入口
 ├── nju.ico / tray_*.ico          # 应用与托盘状态图标
+├── THIRD_PARTY_NOTICES.md        # 第三方开源组件与聚合合规声明
 └── LICENSE                       # MIT 开源许可证
 ```
 
@@ -144,11 +152,12 @@ nju-connect/
 - [系统架构与核心机制详解](docs/ARCHITECTURE.md) — 深入解析设备授信、环境变量隔离、TUN 防回环、睡眠唤醒探活与内置 PAC 架构
 - [Clash Verge Rev / Mihomo 联动指南](docs/CLASH_GUIDE.md) — 预处理 JS 脚本与 UI YAML 模板配置详解
 - [故障排查与排坑手册](docs/TROUBLESHOOTING.md) — 公用防火墙回环拦截、TUN 路由风暴、1081 端口冲突、禁用官方 aTrust 驱动等完整排查方案
-- [更新日志 (CHANGELOG)](docs/CHANGELOG.md) — v1.0 至 v2.1 演进记录
+- [更新日志 (CHANGELOG)](docs/CHANGELOG.md) — v1.0 至 v2.2 演进记录
 
 ---
 
-## 致谢与免责声明
+## 开源许可与致谢
 
-- 本项目底层 aTrust/EasyConnect 用户态隧道核心依赖开源项目 [Mythologyli/zju-connect](https://github.com/Mythologyli/zju-connect)，特此致谢。
-- 本项目仅作为南京大学师生合法访问校内教学与科研资源的轻量级客户端外壳工具；请妥善保管本地 `config.toml` 与 `client_data.json`，切勿将其提交至任何公共代码仓库。
+- 本项目原创代码（`NjuVpnTray.cs`、脚本与文档）采用 [MIT License](LICENSE) 开源；
+- 底层 aTrust/EasyConnect 用户态隧道核心基于开源项目 [Mythologyli/zju-connect](https://github.com/Mythologyli/zju-connect)（采用 [AGPL-3.0](licenses/zju-connect-AGPL-3.0.txt) 开源），Release 完整包以独立可执行文件聚合形式随附原版 `zju-connect.exe`，详见 [第三方组件声明](THIRD_PARTY_NOTICES.md)；
+- 本项目仅作为南京大学师生合法访问校内教学与科研资源的轻量级客户端工具；请妥善保管本地 `config.toml` 与 `client_data.json`，切勿将其提交至任何公共代码仓库。

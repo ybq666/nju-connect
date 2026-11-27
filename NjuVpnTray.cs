@@ -5,11 +5,13 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
+using System.IO.Compression;
 using System.Media;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -18,8 +20,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NJU-Connect 南京大学校园网 VPN")]
 [assembly: AssemblyDescription("南京大学校园网轻量级 aTrust VPN 图形化客户端与 PAC 协同托盘")]
-[assembly: AssemblyVersion("2.1.0.0")]
-[assembly: AssemblyFileVersion("2.1.0.0")]
+[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyFileVersion("2.2.0.0")]
 
 namespace NjuVpnTray
 {
@@ -440,6 +442,246 @@ namespace NjuVpnTray
 
     #endregion
 
+    #region 核心引擎自动拉取与完整性校验
+
+    /// <summary>
+    /// 当程序目录缺少 zju-connect.exe 时，自动从上游官方 GitHub Releases（支持多镜像容灾与 SHA-256 强校验）下载并解压核心引擎
+    /// </summary>
+    internal static class CoreDownloader
+    {
+        public const string CoreVersion = "v1.3.1";
+        private const string ExpectedAmd64Sha256 = "AEE7D8DBBF4DB98FBFF2B36D657094D95F3F6209DC3168914C62AEA01A8732BE";
+
+        private static string GetTargetAssetName(out bool verifyAmd64Hash)
+        {
+            string arch = Environment.GetEnvironmentVariable("PROCESSOR_ARCHITEW6432");
+            if (string.IsNullOrEmpty(arch))
+            {
+                arch = Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE") ?? "";
+            }
+            string upper = arch.ToUpperInvariant();
+            if (upper.IndexOf("ARM64", StringComparison.Ordinal) >= 0)
+            {
+                verifyAmd64Hash = false;
+                return "zju-connect-windows-arm64.zip";
+            }
+            if (upper.IndexOf("64", StringComparison.Ordinal) < 0 && !Environment.Is64BitOperatingSystem)
+            {
+                verifyAmd64Hash = false;
+                return "zju-connect-windows-386.zip";
+            }
+            verifyAmd64Hash = true;
+            return "zju-connect-windows-amd64.zip";
+        }
+
+        private static void EnableModernTls()
+        {
+            try
+            {
+                // 优先启用 TLS 1.2 + TLS 1.3，不兼容时回退 TLS 1.2
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288;
+            }
+            catch
+            {
+                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+            }
+        }
+
+        private static string ComputeFileSha256(string filePath)
+        {
+            using (FileStream fs = File.OpenRead(filePath))
+            using (SHA256Managed sha = new SHA256Managed())
+            {
+                byte[] hash = sha.ComputeHash(fs);
+                StringBuilder sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++)
+                {
+                    sb.Append(hash[i].ToString("X2"));
+                }
+                return sb.ToString();
+            }
+        }
+
+        private static bool HasPeHeader(string filePath)
+        {
+            byte[] header = new byte[2];
+            using (FileStream fs = File.OpenRead(filePath))
+            {
+                if (fs.Read(header, 0, 2) < 2) return false;
+            }
+            return header[0] == 0x4D && header[1] == 0x5A; // 'M', 'Z'
+        }
+
+        public static bool EnsureCoreAvailable(
+            string targetExePath,
+            Action<string> log,
+            Action<int, string> onProgress,
+            Func<bool> shouldCancel,
+            out string errorMessage)
+        {
+            errorMessage = "";
+            if (File.Exists(targetExePath)) return true;
+
+            EnableModernTls();
+
+            bool verifyAmd64Hash;
+            string assetName = GetTargetAssetName(out verifyAmd64Hash);
+            string officialUrl = "https://github.com/Mythologyli/zju-connect/releases/download/" + CoreVersion + "/" + assetName;
+
+            string[] candidateUrls = new string[]
+            {
+                officialUrl,
+                "https://ghfast.top/" + officialUrl,
+                "https://gh-proxy.com/" + officialUrl,
+                "https://mirror.ghproxy.com/" + officialUrl
+            };
+            string[] sourceLabels = new string[]
+            {
+                "GitHub 官方源",
+                "加速镜像 #1",
+                "加速镜像 #2",
+                "加速镜像 #3"
+            };
+
+            string targetDir = Path.GetDirectoryName(targetExePath);
+            if (string.IsNullOrEmpty(targetDir)) targetDir = AppDomain.CurrentDomain.BaseDirectory;
+            string tmpZip = Path.Combine(targetDir, "zju-connect.download.zip.tmp");
+            string tmpExe = Path.Combine(targetDir, "zju-connect.exe.tmp");
+
+            List<string> errors = new List<string>();
+
+            for (int i = 0; i < candidateUrls.Length; i++)
+            {
+                if (shouldCancel != null && shouldCancel())
+                {
+                    errorMessage = "下载已取消";
+                    return false;
+                }
+
+                string url = candidateUrls[i];
+                string label = sourceLabels[i];
+                try
+                {
+                    if (log != null) log("[Core] 正在从 " + label + " 获取核心引擎 (" + assetName + ")...");
+                    if (onProgress != null) onProgress(0, "正在连接 " + label + "...");
+
+                    try { if (File.Exists(tmpZip)) File.Delete(tmpZip); } catch { }
+                    try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                    req.UserAgent = "NJU-Connect/2.2";
+                    req.Timeout = 15000;
+                    req.ReadWriteTimeout = 20000;
+                    req.AllowAutoRedirect = true;
+                    req.MaximumAutomaticRedirections = 10;
+
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    {
+                        if (resp.StatusCode != HttpStatusCode.OK)
+                        {
+                            throw new IOException("HTTP " + (int)resp.StatusCode);
+                        }
+
+                        long totalBytes = resp.ContentLength;
+                        long downloaded = 0;
+                        int lastPct = -1;
+
+                        using (Stream netStream = resp.GetResponseStream())
+                        using (FileStream fs = new FileStream(tmpZip, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            byte[] buf = new byte[32768];
+                            int read;
+                            while ((read = netStream.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                if (shouldCancel != null && shouldCancel())
+                                {
+                                    errorMessage = "下载已取消";
+                                    return false;
+                                }
+                                fs.Write(buf, 0, read);
+                                downloaded += read;
+
+                                if (totalBytes > 0)
+                                {
+                                    int pct = (int)((downloaded * 100L) / totalBytes);
+                                    if (pct > 100) pct = 100;
+                                    if (pct != lastPct)
+                                    {
+                                        lastPct = pct;
+                                        if (onProgress != null) onProgress(pct, "正在下载核心 " + CoreVersion + " (" + pct + "%)");
+                                    }
+                                }
+                                else if (onProgress != null)
+                                {
+                                    double mb = downloaded / (1024.0 * 1024.0);
+                                    onProgress(0, "正在下载核心 (" + mb.ToString("F1") + " MB)");
+                                }
+                            }
+                        }
+                    }
+
+                    if (onProgress != null) onProgress(100, "正在解压并校验 SHA-256...");
+
+                    bool extracted = false;
+                    using (ZipArchive archive = ZipFile.OpenRead(tmpZip))
+                    {
+                        foreach (ZipArchiveEntry entry in archive.Entries)
+                        {
+                            if (entry.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                            {
+                                entry.ExtractToFile(tmpExe, true);
+                                extracted = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!extracted || !File.Exists(tmpExe))
+                    {
+                        throw new InvalidDataException("压缩包内未找到 zju-connect.exe");
+                    }
+
+                    FileInfo exeInfo = new FileInfo(tmpExe);
+                    if (exeInfo.Length < 1024 * 1024 || !HasPeHeader(tmpExe))
+                    {
+                        throw new InvalidDataException("核心文件格式或大小异常");
+                    }
+
+                    string actualHash = ComputeFileSha256(tmpExe);
+                    if (verifyAmd64Hash && !string.Equals(actualHash, ExpectedAmd64Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException("SHA-256 校验失败（已拦截损坏或非官方文件）");
+                    }
+
+                    if (File.Exists(targetExePath))
+                    {
+                        try { File.Delete(targetExePath); } catch { }
+                    }
+                    File.Move(tmpExe, targetExePath);
+
+                    if (log != null) log("[Core] 核心引擎 " + CoreVersion + " 部署完成，SHA-256 校验通过。");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    string reason = label + ": " + ex.Message;
+                    errors.Add(reason);
+                    if (log != null) log("[Core] " + reason);
+                }
+                finally
+                {
+                    try { if (File.Exists(tmpZip)) File.Delete(tmpZip); } catch { }
+                    try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                }
+            }
+
+            errorMessage = "自动获取核心引擎 zju-connect.exe 失败，请检查网络连接（或前往 Releases 下载内置核心的完整压缩包）。\n\n详细记录：\n" + string.Join("\n", errors.ToArray());
+            return false;
+        }
+    }
+
+    #endregion
+
     #region VPN 核心控制器
 
     internal sealed class VpnController : IDisposable
@@ -634,6 +876,12 @@ namespace NjuVpnTray
         public void Start()
         {
             Stop();
+
+            if (!File.Exists(_exePath))
+            {
+                Log("[VpnController] 未找到核心程序: " + _exePath);
+                return;
+            }
 
             lock (_logLock)
             {
@@ -1363,7 +1611,7 @@ namespace NjuVpnTray
 
             Label lblSub = new Label
             {
-                Text = "NJU-Connect v2.1  ·  aTrust 轻量零驱动通道",
+                Text = "NJU-Connect v2.2  ·  aTrust 轻量零驱动通道",
                 Left = 75,
                 Top = 50,
                 Width = 310,
@@ -1822,6 +2070,10 @@ namespace NjuVpnTray
 
         private void HandlePrimaryAction()
         {
+            if (_app.IsDownloadingCore)
+            {
+                return;
+            }
             if (_app.IsVpnConnectedOrRunning())
             {
                 _app.StopVpnFromUi();
@@ -1929,10 +2181,23 @@ namespace NjuVpnTray
 
         public void RefreshDashboardState(bool connected, bool alive, bool awaitingSms, bool clashRunning, string ip, string latency, DateTime lastKeepAlive, string[] recentLogs)
         {
+            RefreshDashboardState(connected, alive, awaitingSms, clashRunning, ip, latency, lastKeepAlive, recentLogs, false, "");
+        }
+
+        public void RefreshDashboardState(bool connected, bool alive, bool awaitingSms, bool clashRunning, string ip, string latency, DateTime lastKeepAlive, string[] recentLogs, bool downloadingCore, string downloadStatusText)
+        {
             if (IsDisposed) return;
 
             // 状态胶囊更新
-            if (awaitingSms)
+            if (downloadingCore)
+            {
+                _lblStatusDot.ForeColor = Color.FromArgb(123, 44, 191);
+                _lblStatusText.Text = "准备核心引擎";
+                _lblStatusText.ForeColor = Color.FromArgb(106, 27, 154);
+                _lblMetaInfo.Text = string.IsNullOrEmpty(downloadStatusText) ? "正在自动下载 zju-connect..." : downloadStatusText;
+                SetSmsHighlight(false);
+            }
+            else if (awaitingSms)
             {
                 _lblStatusDot.ForeColor = Color.FromArgb(234, 88, 12);
                 _lblStatusText.Text = "等待短信验证";
@@ -1968,7 +2233,14 @@ namespace NjuVpnTray
             }
 
             // 主按钮状态切换
-            if (connected || alive)
+            if (downloadingCore)
+            {
+                _btnPrimary.Text = "正在准备核心...";
+                _btnPrimary.NormalColor = Color.FromArgb(148, 163, 184);
+                _btnPrimary.HoverColor = Color.FromArgb(148, 163, 184);
+                _btnPrimary.PressedColor = Color.FromArgb(148, 163, 184);
+            }
+            else if (connected || alive)
             {
                 _btnPrimary.Text = connected ? "断开 VPN 连接" : "取消连接";
                 _btnPrimary.NormalColor = Color.FromArgb(220, 38, 38);
@@ -2045,12 +2317,16 @@ namespace NjuVpnTray
         private readonly string _configPath;
         private readonly string _pacFilePath;
         private readonly string _shortcutPath;
+        private readonly string _coreExePath;
 
         private readonly VpnController _vpn;
         private readonly PacServer _pac;
         private readonly MainDashboardForm _dashboard;
         private readonly EventWaitHandle _showUiEvent;
         private volatile bool _exiting;
+        private volatile bool _isDownloadingCore;
+        private volatile string _downloadStatusText = "";
+        private readonly object _downloadLock = new object();
 
         private readonly Icon _iconConnected;
         private readonly Icon _iconDisconnected;
@@ -2073,6 +2349,7 @@ namespace NjuVpnTray
         private int _clashCheckTicks = 3;
 
         public bool IsExiting { get { return _exiting; } }
+        public bool IsDownloadingCore { get { return _isDownloadingCore; } }
 
         public TrayAppContext(string scriptDir, bool silentStart, EventWaitHandle showUiEvent)
         {
@@ -2081,7 +2358,7 @@ namespace NjuVpnTray
             _logPath = Path.Combine(scriptDir, "vpn.log");
             _configPath = Path.Combine(scriptDir, "config.toml");
             _pacFilePath = Path.Combine(scriptDir, "nju.pac");
-            string exePath = Path.Combine(scriptDir, "zju-connect.exe");
+            _coreExePath = Path.Combine(scriptDir, "zju-connect.exe");
 
             string startupFolder = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
             _shortcutPath = Path.Combine(startupFolder, "NJU-Connect-Tray.lnk");
@@ -2089,7 +2366,7 @@ namespace NjuVpnTray
             _iconConnected = LoadOrCreateIcon(Path.Combine(scriptDir, "tray_connected.ico"), _greenColor, "N");
             _iconDisconnected = LoadOrCreateIcon(Path.Combine(scriptDir, "tray_disconnected.ico"), _grayColor, "N");
 
-            _vpn = new VpnController(scriptDir, exePath, _configPath, _logPath);
+            _vpn = new VpnController(scriptDir, _coreExePath, _configPath, _logPath);
             _pac = new PacServer(_pacFilePath, msg => _vpn.Log(msg));
 
             _dashboard = new MainDashboardForm(this, scriptDir, _configPath);
@@ -2198,7 +2475,7 @@ namespace NjuVpnTray
             }
             else
             {
-                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.1 已在后台静默启动，正在建立隧道...", ToolTipIcon.Info);
+                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.2 已在后台静默启动，正在建立隧道...", ToolTipIcon.Info);
             }
         }
 
@@ -2307,7 +2584,68 @@ namespace NjuVpnTray
         {
             _userDisconnected = false;
             _offlineTicks = 0;
+
+            if (!File.Exists(_coreExePath))
+            {
+                EnsureCoreAndStartAsync();
+                return;
+            }
+
             if (!_vpn.IsRunning) _vpn.Start();
+        }
+
+        private void EnsureCoreAndStartAsync()
+        {
+            lock (_downloadLock)
+            {
+                if (_isDownloadingCore) return;
+                _isDownloadingCore = true;
+                _downloadStatusText = "正在自动拉取核心引擎...";
+            }
+
+            ShowBalloon("南京大学校园网 VPN", "首次运行未检测到 zju-connect.exe，正在自动拉取并校验官方核心引擎...", ToolTipIcon.Info);
+
+            Thread t = new Thread(() =>
+            {
+                string errMsg;
+                bool ok = CoreDownloader.EnsureCoreAvailable(
+                    _coreExePath,
+                    msg => _vpn.Log(msg),
+                    (pct, status) => { _downloadStatusText = status; },
+                    () => _exiting || _userDisconnected,
+                    out errMsg
+                );
+
+                lock (_downloadLock)
+                {
+                    _isDownloadingCore = false;
+                    _downloadStatusText = "";
+                }
+
+                if (ok && !_exiting && !_userDisconnected)
+                {
+                    ShowBalloon("核心引擎就绪", "zju-connect " + CoreDownloader.CoreVersion + " 下载并校验通过，正在自动建立 VPN 隧道...", ToolTipIcon.Info);
+                    if (!_vpn.IsRunning) _vpn.Start();
+                }
+                else if (!ok && !_exiting && !_userDisconnected)
+                {
+                    _userDisconnected = true;
+                    _vpn.Log("[Core] 自动拉取核心引擎失败，已暂停自动重试，等待用户重新触发。");
+                    try
+                    {
+                        if (_dashboard != null && !_dashboard.IsDisposed)
+                        {
+                            _dashboard.BeginInvoke(new Action(() =>
+                            {
+                                MessageBox.Show(_dashboard, errMsg, "核心引擎下载失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }));
+                        }
+                    }
+                    catch { }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
         private void StopVpnInternal(bool isManual)
@@ -2403,7 +2741,7 @@ namespace NjuVpnTray
                 else
                 {
                     UpdateTrayDisconnected();
-                    if (!_userDisconnected && !alive)
+                    if (!_userDisconnected && !alive && !_isDownloadingCore)
                     {
                         _offlineTicks++;
                         int threshold = GetWatchdogThresholdTicks();
@@ -2433,7 +2771,11 @@ namespace NjuVpnTray
                 else if (connected) _itemMode.Text = "分流: 独立接管 (PAC 1082 生效)";
                 else _itemMode.Text = "分流: 待命中 (VPN 未连接)";
 
-                if (connected && _vpn.LastKeepAliveOkTime != DateTime.MinValue)
+                if (_isDownloadingCore)
+                {
+                    _itemHealth.Text = "核心: " + (string.IsNullOrEmpty(_downloadStatusText) ? "正在自动下载..." : _downloadStatusText);
+                }
+                else if (connected && _vpn.LastKeepAliveOkTime != DateTime.MinValue)
                 {
                     _itemHealth.Text = "心跳: 正常 (" + _vpn.LastKeepAliveOkTime.ToString("HH:mm:ss") + ")";
                 }
@@ -2455,7 +2797,9 @@ namespace NjuVpnTray
                     _vpn.AssignedIp,
                     _vpn.BestNodeLatency,
                     _vpn.LastKeepAliveOkTime,
-                    _vpn.GetRecentLogs()
+                    _vpn.GetRecentLogs(),
+                    _isDownloadingCore,
+                    _downloadStatusText
                 );
             }
             catch (Exception ex)

@@ -1,0 +1,94 @@
+name: Build and Release NJU-Connect
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布版本标签（如 v2.2.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    env:
+      ZJU_CONNECT_VERSION: v1.3.1
+      ZJU_CONNECT_SHA256: AEE7D8DBBF4DB98FBFF2B36D657094D95F3F6209DC3168914C62AEA01A8732BE
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 编译原生单文件 NjuVpnTray.exe
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+
+      - name: 拉取并校验上游官方 zju-connect 核心 (Windows amd64)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/Mythologyli/zju-connect/releases/download/$env:ZJU_CONNECT_VERSION/zju-connect-windows-amd64.zip"
+          Invoke-WebRequest -Uri $url -OutFile zju-connect-windows-amd64.zip -UseBasicParsing
+          Expand-Archive -Path zju-connect-windows-amd64.zip -DestinationPath .\upstream_core -Force
+          $coreExe = Get-ChildItem -Path .\upstream_core -Filter *.exe -Recurse | Select-Object -First 1
+          if (-not $coreExe) { throw "未能在上游压缩包中找到 zju-connect.exe" }
+          $actualHash = (Get-FileHash $coreExe.FullName -Algorithm SHA256).Hash
+          Write-Host "上游核心 SHA-256: $actualHash"
+          if ($actualHash -ne $env:ZJU_CONNECT_SHA256) {
+            throw "SHA-256 校验不匹配！期望: $env:ZJU_CONNECT_SHA256, 实际: $actualHash"
+          }
+          Copy-Item $coreExe.FullName .\zju-connect.exe -Force
+
+      - name: 组装开箱即用发布压缩包
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $pkgDir = ".\dist\nju-connect-$tag-win-x64"
+          New-Item -ItemType Directory -Path $pkgDir -Force | Out-Null
+
+          $items = @(
+            "NjuVpnTray.exe",
+            "zju-connect.exe",
+            "NjuVpnTray.cs",
+            "build.ps1",
+            "config.example.toml",
+            "nju.pac",
+            "nju.ico",
+            "tray_connected.ico",
+            "tray_disconnected.ico",
+            "README.md",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md",
+            "一键连接南京大学VPN.bat",
+            "停止VPN.bat",
+            "start_tray.vbs",
+            "启动南大VPN托盘助手.vbs"
+          )
+          foreach ($item in $items) {
+            Copy-Item $item $pkgDir -Force
+          }
+          Copy-Item "clash" (Join-Path $pkgDir "clash") -Recurse -Force
+          Copy-Item "scripts" (Join-Path $pkgDir "scripts") -Recurse -Force
+          Copy-Item "licenses" (Join-Path $pkgDir "licenses") -Recurse -Force
+
+          $zipPath = ".\dist\nju-connect-$tag-win-x64.zip"
+          Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - name: 发布 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/nju-connect-${{ env.RELEASE_TAG }}-win-x64.zip
+            NjuVpnTray.exe
