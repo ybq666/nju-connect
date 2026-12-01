@@ -20,16 +20,17 @@
 
 在校外访问南京大学校内资源（统一身份认证、网上办事大厅、图书馆/知网、内网 GitLab 以及课题组 GPU 算力集群等）时，官方深信服 `aTrust` 客户端存在诸多痛点。**NJU-Connect** 基于优秀的开源协议核心 [`zju-connect`](https://github.com/Mythologyli/zju-connect)，专为南京大学新版 aTrust 网关（`vpn.nju.edu.cn`）打造了**单文件原生 Windows 桌面控制面板与全自动保活自愈引擎（`NjuVpnTray.exe`）**：
 
-| 对比维度 | 官方深信服 aTrust 客户端 | NJU-Connect v2.2 |
+| 对比维度 | 官方深信服 aTrust 客户端 | NJU-Connect v2.3 |
 | :--- | :--- | :--- |
 | **开箱体验** | 需下载百兆级安装程序、强制管理员权限安装驱动并重启 | **解压即用**：Release 完整包已内置官方核心；缺失核心时 GUI 自动拉取校验 |
+| **环境自愈** | 端口冲突/防火墙拦截黑盒报错，排查困难 | **内置环境体检与一键修复 (`EnvDoctor`)**：自动检测目录、端口、防火墙、Clash TUN 回环并支持一键 UAC 放行 |
 | **系统侵入** | 强制安装虚拟网卡、WFP 过滤驱动（`aTrustNetflt_1`）及 7+ 常驻守护进程 | **零驱动、纯用户态、仅监听本地环回端口 (`127.0.0.1:1080/1081/1082`)** |
-| **与 Clash 共存** | 强占 `0.0.0.0/0` 全局路由，与 Clash TUN 严重冲突死锁 | **完美共生**：作为 Clash 专属内网 SOCKS5 上游节点，置顶进程防回环规则 |
+| **与 Clash 共存** | 强占 `0.0.0.0/0` 全局路由，与 Clash TUN 严重冲突死锁 | **完美共生**：作为 Clash 专属内网 SOCKS5 上游节点，置顶进程防回环规则并自动预警 |
 | **无 Clash 兜底** | 不支持局部代理分流 | **内置轻量 PAC 服务器 (`1082`)**：Clash 运行时自动退让，关闭时自动接管 |
 | **频繁短信认证** | 后台常驻保活但高占用 | **自动 `trust-device` 设备授信 + 指纹固化 + HTTP 心跳**，实现跨周免短信 |
-| **长时间挂机假死** | — | **多维僵尸隧道自愈 + 阶梯退避看门狗 + 睡眠唤醒主动探活** |
+| **长时间挂机假死** | — | **多维僵尸隧道自愈 + 认证熔断防锁号 + 阶梯退避看门狗 + 睡眠唤醒主动探活** |
 | **开发者友好度** | 黑盒不可集成 | 原生暴露标准 `SOCKS5 (1080)` / `HTTP (1081)`，直连 VS Code Remote SSH / CLI / Git |
-| **运行依赖与体积** | 200 MB+ 内存多进程 | 单文件原生 GUI 仅 **~136 KB**，零 Python/Node/PowerShell 依赖，内置 `.NET 4.x` 秒开 |
+| **运行依赖与体积** | 200 MB+ 内存多进程 | 单文件原生 GUI 仅 **~173 KB**，零 Python/Node/PowerShell 依赖，内置 `.NET 4.x` 秒开 |
 
 ---
 
@@ -37,17 +38,23 @@
 
 <table>
   <tr>
-    <td align="center" width="33%">
-      <img src="docs/assets/gui-launch.png" alt="启动与账号认证界面" /><br />
-      <sub><b>启动与账号配置</b>（支持记住凭据与密码显隐）</sub>
+    <td align="center" width="50%">
+      <img src="docs/assets/gui-launch.png" alt="启动与账号认证界面" width="360" /><br />
+      <sub><b>启动与账号配置</b>（记住凭据、密码显隐、快捷环境体检入口）</sub>
     </td>
-    <td align="center" width="33%">
-      <img src="docs/assets/gui-connected.png" alt="已连接运行态" /><br />
-      <sub><b>已连接运行态</b>（实时内网 IP、分流模式与心跳）</sub>
+    <td align="center" width="50%">
+      <img src="docs/assets/gui-connected.png" alt="已连接运行态" width="360" /><br />
+      <sub><b>已连接运行态</b>（实时内网 IP、分流模式与心跳保活）</sub>
     </td>
-    <td align="center" width="33%">
-      <img src="docs/assets/gui-sms.png" alt="短信二次验证高亮态" /><br />
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/gui-sms.png" alt="短信二次验证高亮态" width="360" /><br />
       <sub><b>短信二次验证</b>（自动唤醒高亮、默认附带 <code>$</code> 授信）</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/gui-env-doctor.png" alt="运行环境体检与一键修复" width="420" /><br />
+      <sub><b>内置环境体检与一键修复</b>（防火墙放行、Clash TUN 防回环、端口检测与隧道实测）</sub>
     </td>
   </tr>
 </table>
@@ -56,6 +63,9 @@
 
 ## 核心特性
 
+- **内置「环境体检与一键修复」引擎 (`EnvDoctor`)**：
+  - 平时**零管理员权限、零打扰**，后台静默哨兵自动护航；点击主界面右上角「环境体检」随时执行 6 项全自动检查：运行目录与写权限（拦截压缩包未解压在 `%TEMP%` 直接运行）、核心引擎完整性、本地 `1080/1081/1082` 端口占用进程与 Windows Hyper-V/WSL 动态保留端口段冲突、Windows 防火墙回环放行状态、官方深信服 aTrust 冲突进程、Clash TUN 防回环规则检测；
+  - **免外部脚本一键自愈**：检测到防火墙回环拦截、系统保留端口封死或 Clash 缺失防回环脚本时，直接内置 `--fix-firewall` / `--fix-dynamicport` 按需触发瞬态 UAC 一键修复，或安全注入/复制 Clash 脚本，并支持一键实测经由 `127.0.0.1:1080` 穿透至校内网关的端到端延迟。
 - **开箱即用 + 核心自动引导（零手动下载）**：Release 完整压缩包已直接集成官方原版 `zju-connect.exe (v1.3.1)`；即便只下载单文件 `NjuVpnTray.exe` 或源码自行编译，首次连接时程序也会自动从官方源/多镜像容灾拉取核心引擎，并经 **SHA-256 强校验** 与原生内存解压后无缝连接。
 - **原生高颜值南大紫 GUI + 系统托盘常驻**：单文件 `NjuVpnTray.exe` 零外部依赖；支持高 DPI 锐利渲染、Windows 11 圆角阴影、单实例跨进程唤醒（已在后台运行时再次双击直接呼出主窗口）、以及开机 `--silent` 静默自启。
 - **内置短信验证与自动设备授信**：自动抓取手机号并高亮置顶验证码输入框；默认勾选自动附加 `$` 前缀，并在登录成功后异步调用 `zju-connect -trust-device` 登记服务端受信任终端。
@@ -74,7 +84,7 @@
 
 ### 第 1 步：下载解压，直接双击启动
 
-1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases/latest) 下载 **开箱即用完整包** `nju-connect-v2.2.1-win-x64.zip`（**已内置官方原版 `zju-connect.exe v1.3.1` 核心**、配置模板、分流规则、Clash 脚本与一键工具，**无需再去上游下载任何文件**）；
+1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases/latest) 下载 **开箱即用完整包** `nju-connect-v2.3.0-win-x64.zip`（**已内置官方原版 `zju-connect.exe v1.3.1` 核心**、配置模板、分流规则、Clash 脚本与一键工具，**无需再去上游下载任何文件**）；
 2. 解压至任意不含中文空格的目录（如 `D:\nju-connect\`），直接双击运行 **`NjuVpnTray.exe`**；
    > 💡 如果你是通过 `git clone` 自行编译，或只下载了单个 `NjuVpnTray.exe`，同样无需手动下载——首次点击「立即连接 VPN」时，程序会自动从上游拉取核心并通过 SHA-256 校验后自动连接！
 
@@ -95,7 +105,7 @@
   - **SSH 穿透**：在 `~/.ssh/config` 中配置 `ProxyCommand connect.exe -S 127.0.0.1:1080 %h %p`（`connect.exe` 可用 Git Bash 自带的 `connect.exe` 或开源 `gotoh/ssh-connect`）；
   - **终端 CLI**：临时设置 `$env:http_proxy="http://127.0.0.1:1081"; $env:https_proxy="http://127.0.0.1:1081"`。
 
-> **若本机开启了 Windows 公用防火墙导致连接 `127.0.0.1:1080/1081/1082` 超时**：以管理员身份运行一次 [`scripts/setup-firewall.ps1`](scripts/setup-firewall.ps1)，即可添加仅限 `127.0.0.1` 本机回环的最小权限放行规则（绝不对外网暴露端口）。
+> **新机防踩坑提示**：若连接公共 Wi-Fi 遇到防火墙拦截本地 `127.0.0.1:1080/1081/1082` 超时，程序会在建连后自动探活并弹出 **一键放行（UAC）** 提示；你也可以随时点击主界面右上角 **「环境体检」** 一键完成防火墙放行、Clash TUN 防回环配置与校内端到端连通实测（无需手动运行 PowerShell 脚本）。
 
 ---
 
@@ -153,7 +163,7 @@ nju-connect/
 - [系统架构与核心机制详解](docs/ARCHITECTURE.md) — 深入解析设备授信、环境变量隔离、TUN 防回环、睡眠唤醒探活与内置 PAC 架构
 - [Clash Verge Rev / Mihomo 联动指南](docs/CLASH_GUIDE.md) — 预处理 JS 脚本与 UI YAML 模板配置详解
 - [故障排查与排坑手册](docs/TROUBLESHOOTING.md) — 公用防火墙回环拦截、TUN 路由风暴、1081 端口冲突、禁用官方 aTrust 驱动等完整排查方案
-- [更新日志 (CHANGELOG)](docs/CHANGELOG.md) — v1.0 至 v2.2 演进记录
+- [更新日志 (CHANGELOG)](docs/CHANGELOG.md) — v1.0 至 v2.3 演进记录
 
 ---
 
