@@ -84,7 +84,7 @@
 
 ### 第 1 步：下载解压，直接双击启动
 
-1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases/latest) 下载 **开箱即用完整包** `nju-connect-v2.3.0-win-x64.zip`（**已内置官方原版 `zju-connect.exe v1.3.1` 核心**、配置模板、分流规则、Clash 脚本与一键工具，**无需再去上游下载任何文件**）；
+1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases/latest) 下载 **开箱即用完整包** `nju-connect-v2.3.1-win-x64.zip`（**已内置官方原版 `zju-connect.exe v1.3.1` 核心**、配置模板、分流规则、Clash 脚本与一键工具，**无需再去上游下载任何文件**）；
 2. 解压至任意不含中文空格的目录（如 `D:\nju-connect\`），直接双击运行 **`NjuVpnTray.exe`**；
    > 💡 如果你是通过 `git clone` 自行编译，或只下载了单个 `NjuVpnTray.exe`，同样无需手动下载——首次点击「立即连接 VPN」时，程序会自动从上游拉取核心并通过 SHA-256 校验后自动连接！
 

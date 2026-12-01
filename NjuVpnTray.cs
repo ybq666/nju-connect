@@ -21,8 +21,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NJU-Connect 南京大学校园网 VPN")]
 [assembly: AssemblyDescription("南京大学校园网轻量级 aTrust VPN 图形化客户端、环境体检与 PAC 协同托盘")]
-[assembly: AssemblyVersion("2.3.0.0")]
-[assembly: AssemblyFileVersion("2.3.0.0")]
+[assembly: AssemblyVersion("2.3.1.0")]
+[assembly: AssemblyFileVersion("2.3.1.0")]
 
 namespace NjuVpnTray
 {
@@ -1642,6 +1642,10 @@ namespace NjuVpnTray
         public string AssignedIp { get; private set; }
         public string BestNodeLatency { get; private set; }
         public string LastAuthError { get; private set; }
+        private const int KeepAliveSilenceTimeoutSeconds = 240;
+        private volatile bool _hasKeepAliveUrl;
+        private DateTime _lastResumeTime = DateTime.MinValue;
+
         public string LastAuthErrorTitle { get; private set; }
         public string LastAuthErrorSummary { get; private set; }
         public bool AuthFatalBlocked { get { return _authFatalBlocked; } }
@@ -1836,9 +1840,11 @@ namespace NjuVpnTray
             _isConnected = false;
             _awaitingSms = false;
             _hadKeepAliveOkThisRun = false;
+            _hasKeepAliveUrl = DetectKeepAliveConfigured(_configPath);
             _consecutiveKeepAliveFailures = 0;
             _consecutiveNoNodeFailures = 0;
             _connectedSince = DateTime.MinValue;
+            _lastKeepAliveOkTime = DateTime.MinValue;
             AssignedIp = "";
             BestNodeLatency = "";
 
@@ -1896,8 +1902,54 @@ namespace NjuVpnTray
             }
         }
 
+        private static bool DetectKeepAliveConfigured(string configPath)
+        {
+            try
+            {
+                if (!File.Exists(configPath)) return false;
+                string content = File.ReadAllText(configPath, Encoding.UTF8);
+                return Regex.IsMatch(content, @"(?m)^\s*keep_alive_url\s*=\s*""[^""]+""");
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public void NotifySystemResume()
+        {
+            _lastResumeTime = DateTime.Now;
+        }
+
+        /// <summary>
+        /// 检测 zju-connect 隧道协程静默僵死（既无 KeepAlive: OK 也不输出报错）
+        /// 超过 240 秒无新心跳响应时自动触发无感自愈；支持未配置 keep_alive_url 豁免与休眠唤醒宽限防误判
+        /// </summary>
+        public bool CheckKeepAliveSilence()
+        {
+            if (_isStopping || !IsConnected || _awaitingSms) return false;
+            if (!_hadKeepAliveOkThisRun && !_hasKeepAliveUrl) return false;
+
+            if (_lastResumeTime != DateTime.MinValue && (DateTime.Now - _lastResumeTime).TotalSeconds < 20)
+            {
+                return false;
+            }
+
+            DateTime refTime = _lastKeepAliveOkTime != DateTime.MinValue ? _lastKeepAliveOkTime : _connectedSince;
+            if (refTime == DateTime.MinValue) return false;
+
+            double silentSec = (DateTime.Now - refTime).TotalSeconds;
+            if (silentSec >= KeepAliveSilenceTimeoutSeconds)
+            {
+                TriggerZombieRestart("心跳静默超时（已连续 " + (int)silentSec + "s 无 KeepAlive: OK 响应，疑似隧道协程僵死）");
+                return true;
+            }
+            return false;
+        }
+
         public void ProbeAfterResumeAsync()
         {
+            NotifySystemResume();
             Thread t = new Thread(() =>
             {
                 try
@@ -1942,7 +1994,11 @@ namespace NjuVpnTray
                     }
                     catch { ok = false; }
 
-                    if (ok) Log("[Power] 系统唤醒探活通过：VPN 隧道保持活跃。");
+                    if (ok)
+                    {
+                        _lastKeepAliveOkTime = DateTime.Now;
+                        Log("[Power] 系统唤醒探活通过：VPN 隧道保持活跃。");
+                    }
                     else if (!_isStopping && IsRunning) TriggerZombieRestart("系统休眠唤醒后隧道探活失败");
                 }
                 catch { }
@@ -2697,7 +2753,7 @@ namespace NjuVpnTray
 
             Label lblSub = new Label
             {
-                Text = "NJU-Connect v2.3  ·  aTrust 轻量零驱动通道",
+                Text = "NJU-Connect v2.3.1  ·  aTrust 轻量零驱动通道",
                 Left = 75,
                 Top = 50,
                 Width = 260,
@@ -4116,7 +4172,7 @@ namespace NjuVpnTray
             }
             else
             {
-                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.3 已在后台静默启动，正在建立隧道...", ToolTipIcon.Info);
+                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.3.1 已在后台静默启动，正在建立隧道...", ToolTipIcon.Info);
             }
 
             // 启动后台静默环境哨兵（零打扰，仅发现高危隐患时提示并更新角标）
@@ -4520,6 +4576,7 @@ namespace NjuVpnTray
                 {
                     _offlineTicks = 0;
                     UpdateTrayConnected();
+                    _vpn.CheckKeepAliveSilence();
                 }
                 else
                 {
@@ -4608,6 +4665,7 @@ namespace NjuVpnTray
         {
             if (e.Mode == PowerModes.Resume && !_userDisconnected && !_vpn.AuthFatalBlocked)
             {
+                _vpn.NotifySystemResume();
                 if (_vpn.IsRunning) _vpn.ProbeAfterResumeAsync();
                 else
                 {
