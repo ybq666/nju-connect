@@ -20,8 +20,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NJU-Connect 南京大学校园网 VPN")]
 [assembly: AssemblyDescription("南京大学校园网轻量级 aTrust VPN 图形化客户端与 PAC 协同托盘")]
-[assembly: AssemblyVersion("2.2.0.0")]
-[assembly: AssemblyFileVersion("2.2.0.0")]
+[assembly: AssemblyVersion("2.2.1.0")]
+[assembly: AssemblyFileVersion("2.2.1.0")]
 
 namespace NjuVpnTray
 {
@@ -710,6 +710,10 @@ namespace NjuVpnTray
         private volatile bool _isConnected;
         private volatile bool _hadKeepAliveOkThisRun;
 
+        private readonly object _authErrLock = new object();
+        private volatile bool _authFatalBlocked;
+        private bool _authErrorNotifiedThisRun;
+
         private int _consecutiveKeepAliveFailures;
         private int _consecutiveNoNodeFailures;
         private DateTime _lastRestartTriggerTime = DateTime.MinValue;
@@ -720,6 +724,9 @@ namespace NjuVpnTray
         public string AssignedIp { get; private set; }
         public string BestNodeLatency { get; private set; }
         public string LastAuthError { get; private set; }
+        public string LastAuthErrorTitle { get; private set; }
+        public string LastAuthErrorSummary { get; private set; }
+        public bool AuthFatalBlocked { get { return _authFatalBlocked; } }
         public string LastSmsNotice { get { return _lastSmsNotice; } }
         public bool AwaitingSms { get { return _awaitingSms; } }
         public DateTime LastKeepAliveOkTime { get { return _lastKeepAliveOkTime; } }
@@ -728,6 +735,7 @@ namespace NjuVpnTray
 
         public event Action<string> SmsRequested;
         public event Action<string> LogLineReceived;
+        public event Action<string, string, string> AuthFatalError;
 
         public VpnController(string scriptDir, string exePath, string configPath, string logPath)
         {
@@ -738,6 +746,20 @@ namespace NjuVpnTray
             AssignedIp = "";
             BestNodeLatency = "";
             LastAuthError = "";
+            LastAuthErrorTitle = "";
+            LastAuthErrorSummary = "";
+        }
+
+        public void ClearAuthError()
+        {
+            lock (_authErrLock)
+            {
+                _authFatalBlocked = false;
+                _authErrorNotifiedThisRun = false;
+                LastAuthError = "";
+                LastAuthErrorTitle = "";
+                LastAuthErrorSummary = "";
+            }
         }
 
         public bool IsRunning
@@ -890,6 +912,7 @@ namespace NjuVpnTray
             }
 
             lock (_trustLock) { _deviceTrustChecked = false; }
+            ClearAuthError();
 
             _isStopping = false;
             _isConnected = false;
@@ -900,7 +923,6 @@ namespace NjuVpnTray
             _connectedSince = DateTime.MinValue;
             AssignedIp = "";
             BestNodeLatency = "";
-            LastAuthError = "";
 
             ProcessStartInfo psi = new ProcessStartInfo
             {
@@ -1011,6 +1033,109 @@ namespace NjuVpnTray
             t.Start();
         }
 
+        private static bool IsTransientNetworkError(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return false;
+            string[] netMarkers = new string[]
+            {
+                "i/o timeout", "timed out", "timeout", "deadline exceeded",
+                "dial tcp", "no such host", "connection refused", "connection reset",
+                "network is unreachable", "wsarecv", "wsasend", "eof", "tls:",
+                "bad gateway", "service unavailable", "502", "503", "504"
+            };
+            for (int i = 0; i < netMarkers.Length; i++)
+            {
+                if (line.IndexOf(netMarkers[i], StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
+        }
+
+        private static bool IsFatalAuthError(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return false;
+
+            // tcp tunnel authentication failed 属于已有会话 SID 过期，应允许静默重建而非熔断
+            if (line.IndexOf("tcp tunnel authentication failed", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
+
+            if (line.IndexOf("password authentication failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("username or password is incorrect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("user has been locked", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("account is locked", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("has been locked", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("code 75500000", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("用户名或密码", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("密码错误", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("账号已锁定", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("invalid username", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("invalid password", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("user does not exist", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("验证码错误", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("验证码无效", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (line.IndexOf("SMS", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                 (line.IndexOf("failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                  line.IndexOf("incorrect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                  line.IndexOf("invalid", StringComparison.OrdinalIgnoreCase) >= 0)))
+            {
+                return true;
+            }
+
+            if (line.IndexOf("Login error:", StringComparison.OrdinalIgnoreCase) >= 0 && !IsTransientNetworkError(line))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static string FormatFriendlyAuthError(string line, out string badgeTitle, out string shortSummary)
+        {
+            Match lockMatch = Regex.Match(line, @"try again in\s+(\d+)\s+minute", RegexOptions.IgnoreCase);
+            if (lockMatch.Success || line.IndexOf("has been locked", StringComparison.OrdinalIgnoreCase) >= 0 || line.IndexOf("锁定", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string mins = lockMatch.Success ? lockMatch.Groups[1].Value : "若干";
+                badgeTitle = "账号已锁定";
+                shortSummary = "约 " + mins + " 分钟后解锁（已熔断）";
+                return "南大统一身份认证网关提示当前账号已被临时锁定（约 " + mins + " 分钟后自动解锁）。\n\n" +
+                       "为避免继续撞击网关导致锁定延长，程序已立即停止自动重连。\n" +
+                       "请点击密码栏右侧「显示」核对并修正密码，待解锁后再手动点击「立即连接 VPN」。\n\n原始返回：\n" + line;
+            }
+
+            Match attMatch = Regex.Match(line, @"(\d+)\s+attempts?\s+left", RegexOptions.IgnoreCase);
+            if (attMatch.Success)
+            {
+                string left = attMatch.Groups[1].Value;
+                badgeTitle = "账号或密码错误";
+                shortSummary = "仅剩 " + left + " 次机会（已熔断）";
+                return "南大学工号或统一身份认证密码不正确（网关提示还剩 " + left + " 次尝试机会）。\n\n" +
+                       "为防止触发网关 60 分钟锁号，程序已立即停止自动重试！\n" +
+                       "请点击密码框右侧「显示」仔细核对密码无误后，再手动点击「立即连接 VPN」。\n\n原始返回：\n" + line;
+            }
+
+            if (line.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("用户名或密码", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("75500000", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                badgeTitle = "账号或密码错误";
+                shortSummary = "请核对密码后重连（已熔断）";
+                return "南大学工号或密码校验未通过，程序已立即停止自动重试以防账号锁定。\n\n" +
+                       "请点击密码框右侧「显示」核对凭据后再手动点击「立即连接 VPN」。\n\n原始返回：\n" + line;
+            }
+
+            if (line.IndexOf("SMS", StringComparison.OrdinalIgnoreCase) >= 0 || line.IndexOf("验证码", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                badgeTitle = "短信验证失败";
+                shortSummary = "验证码无效或过期（已熔断）";
+                return "短信验证码校验失败或已过期，程序已暂停自动重试。\n请重新点击「立即连接 VPN」获取最新验证码。\n\n原始返回：\n" + line;
+            }
+
+            badgeTitle = "登录认证失败";
+            shortSummary = "已停止重试，请核对账号";
+            return "aTrust 网关拒绝了本次登录请求，程序已停止自动重试以保护账号安全。\n\n原始返回：\n" + line;
+        }
+
         private void HandleOutput(string line)
         {
             if (line == null) return;
@@ -1032,12 +1157,37 @@ namespace NjuVpnTray
             Match msMatch = Regex.Match(line, @"quality score\s+(\d+\s*ms)", RegexOptions.IgnoreCase);
             if (msMatch.Success) BestNodeLatency = msMatch.Groups[1].Value;
 
-            // 抓取登录失败错误提示
-            if (line.IndexOf("Login error:", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                line.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0 && line.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                line.IndexOf("用户名或密码", StringComparison.OrdinalIgnoreCase) >= 0)
+            // 致命认证错误熔断（防止密码错误被看门狗反复自动重试导致账号锁定）
+            if (IsFatalAuthError(line))
             {
-                LastAuthError = line;
+                bool shouldNotify = false;
+                string badgeTitle = "";
+                string shortSummary = "";
+                string detailMsg = "";
+
+                lock (_authErrLock)
+                {
+                    _authFatalBlocked = true;
+                    LastAuthError = line;
+                    if (!_authErrorNotifiedThisRun)
+                    {
+                        _authErrorNotifiedThisRun = true;
+                        shouldNotify = true;
+                        detailMsg = FormatFriendlyAuthError(line, out badgeTitle, out shortSummary);
+                        LastAuthErrorTitle = badgeTitle;
+                        LastAuthErrorSummary = shortSummary;
+                    }
+                }
+
+                if (shouldNotify)
+                {
+                    Log("[AuthGuard] 监测到认证失败 [" + badgeTitle + "]，已立即熔断自动重连以保护账号不被锁定！");
+                    Action<string, string, string> errHandler = AuthFatalError;
+                    if (errHandler != null)
+                    {
+                        try { errHandler(badgeTitle, shortSummary, detailMsg); } catch { }
+                    }
+                }
             }
 
             // 短信发送提示抓取
@@ -1611,7 +1761,7 @@ namespace NjuVpnTray
 
             Label lblSub = new Label
             {
-                Text = "NJU-Connect v2.2  ·  aTrust 轻量零驱动通道",
+                Text = "NJU-Connect v2.2.1  ·  aTrust 轻量零驱动通道",
                 Left = 75,
                 Top = 50,
                 Width = 310,
@@ -2179,12 +2329,35 @@ namespace NjuVpnTray
             return sb.ToString();
         }
 
+        public void ShowAuthError(string title, string summary, string detail)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<string, string, string>(ShowAuthError), title, summary, detail);
+                return;
+            }
+            BringToFrontAndShow();
+            _lblStatusDot.ForeColor = Color.FromArgb(220, 38, 38);
+            _lblStatusText.Text = string.IsNullOrEmpty(title) ? "认证失败" : title;
+            _lblStatusText.ForeColor = Color.FromArgb(185, 28, 28);
+            _lblMetaInfo.Text = string.IsNullOrEmpty(summary) ? "已停止自动重试" : summary;
+            MessageBox.Show(this, detail, "南京大学 VPN - " + _lblStatusText.Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            _inputPass.InnerTextBox.Focus();
+            _inputPass.InnerTextBox.SelectAll();
+        }
+
         public void RefreshDashboardState(bool connected, bool alive, bool awaitingSms, bool clashRunning, string ip, string latency, DateTime lastKeepAlive, string[] recentLogs)
         {
-            RefreshDashboardState(connected, alive, awaitingSms, clashRunning, ip, latency, lastKeepAlive, recentLogs, false, "");
+            RefreshDashboardState(connected, alive, awaitingSms, clashRunning, ip, latency, lastKeepAlive, recentLogs, false, "", "", "");
         }
 
         public void RefreshDashboardState(bool connected, bool alive, bool awaitingSms, bool clashRunning, string ip, string latency, DateTime lastKeepAlive, string[] recentLogs, bool downloadingCore, string downloadStatusText)
+        {
+            RefreshDashboardState(connected, alive, awaitingSms, clashRunning, ip, latency, lastKeepAlive, recentLogs, downloadingCore, downloadStatusText, "", "");
+        }
+
+        public void RefreshDashboardState(bool connected, bool alive, bool awaitingSms, bool clashRunning, string ip, string latency, DateTime lastKeepAlive, string[] recentLogs, bool downloadingCore, string downloadStatusText, string authErrorTitle, string authErrorSummary)
         {
             if (IsDisposed) return;
 
@@ -2222,6 +2395,14 @@ namespace NjuVpnTray
                 _lblStatusText.Text = "正在建立隧道...";
                 _lblStatusText.ForeColor = Color.FromArgb(106, 27, 154);
                 _lblMetaInfo.Text = "正在握手认证 vpn.nju.edu.cn";
+            }
+            else if (!string.IsNullOrEmpty(authErrorTitle))
+            {
+                _lblStatusDot.ForeColor = Color.FromArgb(220, 38, 38);
+                _lblStatusText.Text = authErrorTitle;
+                _lblStatusText.ForeColor = Color.FromArgb(185, 28, 28);
+                _lblMetaInfo.Text = string.IsNullOrEmpty(authErrorSummary) ? "已熔断自动重试，请核对账号密码" : authErrorSummary;
+                SetSmsHighlight(false);
             }
             else
             {
@@ -2371,6 +2552,19 @@ namespace NjuVpnTray
 
             _dashboard = new MainDashboardForm(this, scriptDir, _configPath);
             _vpn.SmsRequested += notice => _dashboard.FocusSmsPrompt(notice);
+            _vpn.AuthFatalError += (title, summary, detail) =>
+            {
+                // 立即熔断看门狗，杜绝任何自动重试把账号撞锁
+                _userDisconnected = true;
+                _offlineTicks = 0;
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try { _vpn.Stop(); } catch { }
+                    try { _pac.SyncSystemProxy(false, _clashRunning); } catch { }
+                });
+                ShowBalloon("南京大学 VPN - " + title, summary, ToolTipIcon.Error);
+                _dashboard.ShowAuthError(title, summary, detail);
+            };
 
             // 托盘右键菜单
             _menu = new ContextMenuStrip();
@@ -2453,9 +2647,13 @@ namespace NjuVpnTray
             StartShowUiListener();
             _pac.Start();
 
-            // 如果配置已有账号密码，自动开始连接；若未配置账号密码则停在启动页等待用户输入
+            // 如果配置已有真实账号密码（排除示例占位符），自动开始连接；否则停在启动页等待用户输入
             VpnConfigData cfg = ConfigHelper.Load(_configPath);
-            bool hasCreds = !string.IsNullOrWhiteSpace(cfg.Username) && !string.IsNullOrEmpty(cfg.Password);
+            bool hasCreds = !string.IsNullOrWhiteSpace(cfg.Username) &&
+                            !string.IsNullOrEmpty(cfg.Password) &&
+                            cfg.Username.Trim() != "你的南大学工号" &&
+                            cfg.Username.Trim() != "your-student-id" &&
+                            cfg.Password != "你的统一身份认证密码";
             if (hasCreds)
             {
                 StartVpnInternal();
@@ -2475,7 +2673,7 @@ namespace NjuVpnTray
             }
             else
             {
-                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.2 已在后台静默启动，正在建立隧道...", ToolTipIcon.Info);
+                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.2.1 已在后台静默启动，正在建立隧道...", ToolTipIcon.Info);
             }
         }
 
@@ -2562,6 +2760,7 @@ namespace NjuVpnTray
         public void StartVpnFromUi()
         {
             _vpn.ResetBackoff();
+            _vpn.ClearAuthError();
             StartVpnInternal();
         }
 
@@ -2666,6 +2865,7 @@ namespace NjuVpnTray
         public void ReconnectManual()
         {
             _vpn.ResetBackoff();
+            _vpn.ClearAuthError();
             _vpn.Log("[GUI] 用户触发重新连接 VPN...");
             StopVpnInternal(false);
             StartVpnInternal();
@@ -2741,7 +2941,14 @@ namespace NjuVpnTray
                 else
                 {
                     UpdateTrayDisconnected();
-                    if (!_userDisconnected && !alive && !_isDownloadingCore)
+                    if (_vpn.AuthFatalBlocked)
+                    {
+                        _userDisconnected = true;
+                        _offlineTicks = 0;
+                        _itemStatus.Text = "状态: " + (string.IsNullOrEmpty(_vpn.LastAuthErrorTitle) ? "认证失败(已熔断)" : _vpn.LastAuthErrorTitle);
+                        _itemStatus.ForeColor = Color.FromArgb(185, 28, 28);
+                    }
+                    else if (!_userDisconnected && !alive && !_isDownloadingCore)
                     {
                         _offlineTicks++;
                         int threshold = GetWatchdogThresholdTicks();
@@ -2775,6 +2982,10 @@ namespace NjuVpnTray
                 {
                     _itemHealth.Text = "核心: " + (string.IsNullOrEmpty(_downloadStatusText) ? "正在自动下载..." : _downloadStatusText);
                 }
+                else if (_vpn.AuthFatalBlocked)
+                {
+                    _itemHealth.Text = "心跳: 已停止 (" + _vpn.LastAuthErrorSummary + ")";
+                }
                 else if (connected && _vpn.LastKeepAliveOkTime != DateTime.MinValue)
                 {
                     _itemHealth.Text = "心跳: 正常 (" + _vpn.LastKeepAliveOkTime.ToString("HH:mm:ss") + ")";
@@ -2799,7 +3010,9 @@ namespace NjuVpnTray
                     _vpn.LastKeepAliveOkTime,
                     _vpn.GetRecentLogs(),
                     _isDownloadingCore,
-                    _downloadStatusText
+                    _downloadStatusText,
+                    _vpn.LastAuthErrorTitle,
+                    _vpn.LastAuthErrorSummary
                 );
             }
             catch (Exception ex)
@@ -2810,7 +3023,7 @@ namespace NjuVpnTray
 
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
-            if (e.Mode == PowerModes.Resume && !_userDisconnected)
+            if (e.Mode == PowerModes.Resume && !_userDisconnected && !_vpn.AuthFatalBlocked)
             {
                 if (_vpn.IsRunning) _vpn.ProbeAfterResumeAsync();
                 else

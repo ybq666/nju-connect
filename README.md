@@ -60,7 +60,8 @@
 - **原生高颜值南大紫 GUI + 系统托盘常驻**：单文件 `NjuVpnTray.exe` 零外部依赖；支持高 DPI 锐利渲染、Windows 11 圆角阴影、单实例跨进程唤醒（已在后台运行时再次双击直接呼出主窗口）、以及开机 `--silent` 静默自启。
 - **内置短信验证与自动设备授信**：自动抓取手机号并高亮置顶验证码输入框；默认勾选自动附加 `$` 前缀，并在登录成功后异步调用 `zju-connect -trust-device` 登记服务端受信任终端。
 - **彻底隔离代理环境变量**：启动核心子进程与授信子进程前自动剥离 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`，杜绝 KeepAlive 心跳误绕本地 Clash (`7897`) 导致的死循环。
-- **防假死自愈 + 阶梯退避 + 睡眠唤醒探活**：
+- **防假死自愈 + 防锁号认证熔断 (`AuthGuard`) + 阶梯退避 + 睡眠唤醒探活**：
+  - **认证失败秒级熔断**：监测到学工号/密码错误或账号锁定时立即停止一切自动重连，弹窗精准提示剩余尝试次数/解锁时间并聚焦密码框，杜绝后台重试耗尽次数触发网关 60 分钟锁号；
   - 实时嗅探 `invalid SID` / `session expired` / 连续 3 次 KeepAlive 失败 / 连续 5 次无可用节点，毫秒级终结僵尸进程并无感重建；
   - 断网/维护场景下看门狗按 `6s → 15s → 30s → 60s` 自动阶梯退避；
   - 监听 `SystemEvents.PowerModeChanged`，电脑从休眠唤醒后主动经由 SOCKS5 探活，失效即刻自愈。
@@ -73,7 +74,7 @@
 
 ### 第 1 步：下载解压，直接双击启动
 
-1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases/latest) 下载 **开箱即用完整包** `nju-connect-v2.2.0-win-x64.zip`（**已内置官方原版 `zju-connect.exe v1.3.1` 核心**、配置模板、分流规则、Clash 脚本与一键工具，**无需再去上游下载任何文件**）；
+1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases/latest) 下载 **开箱即用完整包** `nju-connect-v2.2.1-win-x64.zip`（**已内置官方原版 `zju-connect.exe v1.3.1` 核心**、配置模板、分流规则、Clash 脚本与一键工具，**无需再去上游下载任何文件**）；
 2. 解压至任意不含中文空格的目录（如 `D:\nju-connect\`），直接双击运行 **`NjuVpnTray.exe`**；
    > 💡 如果你是通过 `git clone` 自行编译，或只下载了单个 `NjuVpnTray.exe`，同样无需手动下载——首次点击「立即连接 VPN」时，程序会自动从上游拉取核心并通过 SHA-256 校验后自动连接！
 
