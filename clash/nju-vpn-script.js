@@ -46,16 +46,16 @@ function main(config, profileName) {
     'DOMAIN,ztna.nju.edu.cn,DIRECT',
     'DOMAIN,vpn.nju.edu.cn,DIRECT',
     'IP-CIDR,219.219.118.0/24,DIRECT',
-    'DOMAIN-KEYWORD,selearning,DIRECT',
     'DOMAIN-KEYWORD,lms,DIRECT',
     'DOMAIN,www.nju.edu.cn,DIRECT',
     'DOMAIN,jw.nju.edu.cn,DIRECT',
     'DOMAIN,grawww.nju.edu.cn,DIRECT',
     'DOMAIN,news.nju.edu.cn,DIRECT',
     'DOMAIN,admission.nju.edu.cn,DIRECT',
-    'IP-CIDR,202.119.32.0/19,DIRECT',
 
-    // 4.2 校内私有网段与核心 IP 池 -> 走「南京大学」策略组
+    // 4.2 校内私有网段、限制公网访问的教学平台与核心 IP 池 -> 走「南京大学」策略组
+    'DOMAIN-KEYWORD,selearning,南京大学',
+    'IP-CIDR,202.119.32.0/19,南京大学,no-resolve',
     'IP-CIDR,172.16.0.0/12,南京大学,no-resolve',
     'IP-CIDR,10.0.0.0/8,南京大学,no-resolve',
     'IP-CIDR,210.28.0.0/16,南京大学,no-resolve',

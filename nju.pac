@@ -15,7 +15,6 @@ function FindProxyForURL(url, host) {
     // 2. 南大公网教学系统与对外门户 (公网教育网出口，禁止进 VPN) -> 直连
     if (shExpMatch(host, "*lms.nju.edu.cn") ||
         shExpMatch(host, "*lms-identity.nju.edu.cn") ||
-        shExpMatch(host, "*selearning.nju.edu.cn") ||
         shExpMatch(host, "www.nju.edu.cn") ||
         shExpMatch(host, "jw.nju.edu.cn") ||
         shExpMatch(host, "grawww.nju.edu.cn") ||
@@ -23,8 +22,7 @@ function FindProxyForURL(url, host) {
         shExpMatch(host, "admission.nju.edu.cn") ||
         shExpMatch(host, "ztna.nju.edu.cn") ||
         shExpMatch(host, "vpn.nju.edu.cn") ||
-        isInNet(host, "219.219.118.0", "255.255.255.0") ||
-        isInNet(host, "202.119.32.0", "255.255.224.0")) {
+        isInNet(host, "219.219.118.0", "255.255.255.0")) {
         return "DIRECT";
     }
 
@@ -50,8 +48,9 @@ function FindProxyForURL(url, host) {
         return PROXY_NJU;
     }
 
-    // 5. 校内公网 IP 段 (表单系统、统一认证等) -> 走南大 VPN
-    if (isInNet(host, "210.28.0.0", "255.255.0.0") ||
+    // 5. 校内公网 IP 段 (教学平台、表单系统、统一认证等) -> 走南大 VPN
+    if (isInNet(host, "202.119.32.0", "255.255.224.0") ||
+        isInNet(host, "210.28.0.0", "255.255.0.0") ||
         isInNet(host, "114.212.0.0", "255.255.0.0") ||
         isInNet(host, "219.219.112.0", "255.255.240.0")) {
         return PROXY_NJU;

@@ -333,10 +333,10 @@ namespace NjuVpnTray
             "function FindProxyForURL(url, host) {\r\n" +
             "    var PROXY_NJU = \"PROXY 127.0.0.1:1081; SOCKS5 127.0.0.1:1080; SOCKS 127.0.0.1:1080; DIRECT\";\r\n" +
             "    if (isPlainHostName(host) || shExpMatch(host, \"127.*\") || shExpMatch(host, \"localhost\") || shExpMatch(host, \"192.168.*\") || isInNet(host, \"192.168.0.0\", \"255.255.0.0\")) return \"DIRECT\";\r\n" +
-            "    if (shExpMatch(host, \"*lms.nju.edu.cn\") || shExpMatch(host, \"*lms-identity.nju.edu.cn\") || shExpMatch(host, \"*selearning.nju.edu.cn\") || shExpMatch(host, \"www.nju.edu.cn\") || shExpMatch(host, \"jw.nju.edu.cn\") || shExpMatch(host, \"grawww.nju.edu.cn\") || shExpMatch(host, \"news.nju.edu.cn\") || shExpMatch(host, \"admission.nju.edu.cn\") || shExpMatch(host, \"ztna.nju.edu.cn\") || shExpMatch(host, \"vpn.nju.edu.cn\") || isInNet(host, \"219.219.118.0\", \"255.255.255.0\") || isInNet(host, \"202.119.32.0\", \"255.255.224.0\")) return \"DIRECT\";\r\n" +
+            "    if (shExpMatch(host, \"*lms.nju.edu.cn\") || shExpMatch(host, \"*lms-identity.nju.edu.cn\") || shExpMatch(host, \"www.nju.edu.cn\") || shExpMatch(host, \"jw.nju.edu.cn\") || shExpMatch(host, \"grawww.nju.edu.cn\") || shExpMatch(host, \"news.nju.edu.cn\") || shExpMatch(host, \"admission.nju.edu.cn\") || shExpMatch(host, \"ztna.nju.edu.cn\") || shExpMatch(host, \"vpn.nju.edu.cn\") || isInNet(host, \"219.219.118.0\", \"255.255.255.0\")) return \"DIRECT\";\r\n" +
             "    if (shExpMatch(host, \"172.1[6-9].*\") || shExpMatch(host, \"172.2[0-9].*\") || shExpMatch(host, \"172.3[0-1].*\") || shExpMatch(host, \"10.*\") || isInNet(host, \"172.16.0.0\", \"255.240.0.0\") || isInNet(host, \"10.0.0.0\", \"255.0.0.0\")) return PROXY_NJU;\r\n" +
             "    if (shExpMatch(host, \"authserver.nju.edu.cn\") || shExpMatch(host, \"ehall.nju.edu.cn\") || shExpMatch(host, \"table.nju.edu.cn\") || shExpMatch(host, \"box.nju.edu.cn\") || shExpMatch(host, \"git.nju.edu.cn\") || shExpMatch(host, \"lib.nju.edu.cn\") || shExpMatch(host, \"nic.nju.edu.cn\") || shExpMatch(host, \"p.nju.edu.cn\")) return PROXY_NJU;\r\n" +
-            "    if (isInNet(host, \"210.28.0.0\", \"255.255.0.0\") || isInNet(host, \"114.212.0.0\", \"255.255.0.0\") || isInNet(host, \"219.219.112.0\", \"255.255.240.0\")) return PROXY_NJU;\r\n" +
+            "    if (isInNet(host, \"202.119.32.0\", \"255.255.224.0\") || isInNet(host, \"210.28.0.0\", \"255.255.0.0\") || isInNet(host, \"114.212.0.0\", \"255.255.0.0\") || isInNet(host, \"219.219.112.0\", \"255.255.240.0\")) return PROXY_NJU;\r\n" +
             "    if (shExpMatch(host, \"*.nju.edu.cn\")) return PROXY_NJU;\r\n" +
             "    return \"DIRECT\";\r\n" +
             "}\r\n";
@@ -801,14 +801,14 @@ namespace NjuVpnTray
                 "    'DOMAIN,ztna.nju.edu.cn,DIRECT',\r\n" +
                 "    'DOMAIN,vpn.nju.edu.cn,DIRECT',\r\n" +
                 "    'IP-CIDR,219.219.118.0/24,DIRECT',\r\n" +
-                "    'DOMAIN-KEYWORD,selearning,DIRECT',\r\n" +
                 "    'DOMAIN-KEYWORD,lms,DIRECT',\r\n" +
                 "    'DOMAIN,www.nju.edu.cn,DIRECT',\r\n" +
                 "    'DOMAIN,jw.nju.edu.cn,DIRECT',\r\n" +
                 "    'DOMAIN,grawww.nju.edu.cn,DIRECT',\r\n" +
                 "    'DOMAIN,news.nju.edu.cn,DIRECT',\r\n" +
                 "    'DOMAIN,admission.nju.edu.cn,DIRECT',\r\n" +
-                "    'IP-CIDR,202.119.32.0/19,DIRECT',\r\n" +
+                "    'DOMAIN-KEYWORD,selearning,南京大学',\r\n" +
+                "    'IP-CIDR,202.119.32.0/19,南京大学,no-resolve',\r\n" +
                 "    'IP-CIDR,172.16.0.0/12,南京大学,no-resolve',\r\n" +
                 "    'IP-CIDR,10.0.0.0/8,南京大学,no-resolve',\r\n" +
                 "    'IP-CIDR,210.28.0.0/16,南京大学,no-resolve',\r\n" +
