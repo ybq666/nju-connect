@@ -21,8 +21,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NJU-Connect 南京大学校园网 VPN")]
 [assembly: AssemblyDescription("南京大学校园网轻量级 aTrust VPN 图形化客户端、环境体检与 PAC 协同托盘")]
-[assembly: AssemblyVersion("2.3.1.0")]
-[assembly: AssemblyFileVersion("2.3.1.0")]
+[assembly: AssemblyVersion("2.3.2.0")]
+[assembly: AssemblyFileVersion("2.3.2.0")]
 
 namespace NjuVpnTray
 {
@@ -884,16 +884,21 @@ namespace NjuVpnTray
 
         public static bool TestEndToEndTunnel(out int elapsedMs, out string detail)
         {
+            return TestEndToEndTunnel(1080, out elapsedMs, out detail);
+        }
+
+        public static bool TestEndToEndTunnel(int socksPort, out int elapsedMs, out string detail)
+        {
             elapsedMs = 0;
             Stopwatch sw = Stopwatch.StartNew();
             try
             {
                 using (TcpClient c = new TcpClient())
                 {
-                    IAsyncResult ar = c.BeginConnect(IPAddress.Loopback, 1080, null, null);
+                    IAsyncResult ar = c.BeginConnect(IPAddress.Loopback, socksPort, null, null);
                     if (!ar.AsyncWaitHandle.WaitOne(2000))
                     {
-                        detail = "连接 127.0.0.1:1080 超时（请确认 VPN 已连接且防火墙已放行回环端口）";
+                        detail = "连接 127.0.0.1:" + socksPort + " 超时（请确认 VPN 已连接且防火墙已放行回环端口）";
                         return false;
                     }
                     c.EndConnect(ar);
@@ -905,7 +910,7 @@ namespace NjuVpnTray
                         byte[] auth = new byte[2];
                         if (ns.Read(auth, 0, 2) != 2 || auth[0] != 0x05 || auth[1] != 0x00)
                         {
-                            detail = "127.0.0.1:1080 未响应标准 SOCKS5 协议（端口可能被其他软件占用）";
+                            detail = "127.0.0.1:" + socksPort + " 未响应标准 SOCKS5 协议（端口可能被其他软件占用）";
                             return false;
                         }
                         byte[] host = Encoding.ASCII.GetBytes("authserver.nju.edu.cn");
@@ -923,7 +928,7 @@ namespace NjuVpnTray
                         elapsedMs = (int)sw.ElapsedMilliseconds;
                         if (n >= 2 && rep[0] == 0x05 && rep[1] == 0x00)
                         {
-                            detail = "成功经由 127.0.0.1:1080 穿透至 authserver.nju.edu.cn:443（耗时 " + elapsedMs + " ms）";
+                            detail = "成功经由 127.0.0.1:" + socksPort + " 穿透至 authserver.nju.edu.cn:443（耗时 " + elapsedMs + " ms）";
                             return true;
                         }
                         detail = "SOCKS5 代理拒绝或上游隧道未建立（返回码 0x" + (n >= 2 ? rep[1].ToString("X2") : "FF") + "）";
@@ -938,6 +943,31 @@ namespace NjuVpnTray
                 detail = "隧道探活失败：" + ex.Message;
                 return false;
             }
+        }
+
+        public static void GetConfiguredPorts(string scriptDir, out int socksPort, out int httpPort)
+        {
+            socksPort = 1080;
+            httpPort = 1081;
+            try
+            {
+                string cfgPath = Path.Combine(scriptDir, "config.toml");
+                if (!File.Exists(cfgPath)) return;
+                string raw = File.ReadAllText(cfgPath, Encoding.UTF8);
+                Match ms = Regex.Match(raw, @"(?m)^\s*socks_bind\s*=\s*""[^"":]*:(\d+)""");
+                if (ms.Success)
+                {
+                    int p;
+                    if (int.TryParse(ms.Groups[1].Value, out p) && p > 0 && p <= 65535) socksPort = p;
+                }
+                Match mh = Regex.Match(raw, @"(?m)^\s*http_bind\s*=\s*""[^"":]*:(\d+)""");
+                if (mh.Success)
+                {
+                    int p;
+                    if (int.TryParse(mh.Groups[1].Value, out p) && p > 0 && p <= 65535) httpPort = p;
+                }
+            }
+            catch { }
         }
 
         private static string RunHiddenCommand(string fileName, string arguments, out int exitCode)
@@ -1269,12 +1299,16 @@ namespace NjuVpnTray
                 });
             }
 
-            // 3. 本地端口冲突与 Windows 动态保留段
+            // 3. 本地端口冲突与 Windows 动态保留段（动态读取 config.toml 实际配置端口）
+            int socksPort, httpPort;
+            GetConfiguredPorts(scriptDir, out socksPort, out httpPort);
+            int[] ports = new int[] { socksPort, httpPort, 1082 };
+            string portLabel = socksPort + "/" + httpPort + "/1082";
+
             List<int> excludedPorts;
-            bool hasExcluded = IsPortExcludedByWindows(new int[] { 1080, 1081, 1082 }, out excludedPorts);
+            bool hasExcluded = IsPortExcludedByWindows(ports, out excludedPorts);
             List<string> occupiedDesc = new List<string>();
             int selfPid = Process.GetCurrentProcess().Id;
-            int[] ports = new int[] { 1080, 1081, 1082 };
             for (int i = 0; i < ports.Length; i++)
             {
                 int p = ports[i];
@@ -1282,7 +1316,11 @@ namespace NjuVpnTray
                 if (pid > 0 && pid != selfPid)
                 {
                     string pname = GetProcessNameSafe(pid);
-                    if (p == 1082 || !string.Equals(pname, "zju-connect", StringComparison.OrdinalIgnoreCase))
+                    // 正常服务态下 zju-connect 占用 socks/http、运行中的 NjuVpnTray 占用 1082 属于预期行为，不误判为端口冲突
+                    bool isExpectedOwner =
+                        ((p == socksPort || p == httpPort) && string.Equals(pname, "zju-connect", StringComparison.OrdinalIgnoreCase)) ||
+                        (p == 1082 && string.Equals(pname, "NjuVpnTray", StringComparison.OrdinalIgnoreCase));
+                    if (!isExpectedOwner)
                     {
                         occupiedDesc.Add(p + " 被 " + pname + " (PID " + pid + ") 占用");
                     }
@@ -1295,7 +1333,7 @@ namespace NjuVpnTray
                 list.Add(new EnvCheckItem
                 {
                     Key = "ports_check",
-                    Title = "本地端口 (1080/1081/1082)",
+                    Title = "本地端口 (" + portLabel + ")",
                     Severity = CheckSeverity.Error,
                     Summary = "端口 " + ps + " 被 Windows Hyper-V/WSL 保留段封死",
                     Detail = "点击右侧「重置端口段」可将动态端口范围恢复为标准 49152-65535（重启电脑后永久生效）。",
@@ -1308,7 +1346,7 @@ namespace NjuVpnTray
                 list.Add(new EnvCheckItem
                 {
                     Key = "ports_check",
-                    Title = "本地端口 (1080/1081/1082)",
+                    Title = "本地端口 (" + portLabel + ")",
                     Severity = CheckSeverity.Error,
                     Summary = "端口冲突：" + string.Join("；", occupiedDesc.ToArray()),
                     Detail = "请关闭占用对应端口的程序，或在 config.toml 中修改 socks_bind/http_bind 端口。",
@@ -1321,19 +1359,21 @@ namespace NjuVpnTray
                 list.Add(new EnvCheckItem
                 {
                     Key = "ports_check",
-                    Title = "本地端口 (1080/1081/1082)",
+                    Title = "本地端口 (" + portLabel + ")",
                     Severity = CheckSeverity.Ok,
-                    Summary = "1080 / 1081 / 1082 均无冲突且未被系统保留段占用",
+                    Summary = portLabel + " 均无外部冲突且未被系统保留段占用",
                     Detail = "",
                     ActionLabel = "",
                     ActionKey = ""
                 });
             }
 
-            // 4. Windows 防火墙回环放行检查 + 实测握手
+            // 4. Windows 防火墙回环放行检查 + 完整 SOCKS5 实测（避免半途断开触发 EOF 噪音日志）
             bool hasZjuAllow, hasTrayAllow, hasLoopbackBlocker, anyFwEnabled;
             InspectFirewallRegistry(scriptDir, out hasZjuAllow, out hasTrayAllow, out hasLoopbackBlocker, out anyFwEnabled);
-            bool socksReachable = !vpnRunning || TestSocks5Greeting(1080, 900);
+            int tunnelMs = 0;
+            string tunnelDetail = "";
+            bool socksReachable = !vpnRunning || TestEndToEndTunnel(socksPort, out tunnelMs, out tunnelDetail);
 
             if (vpnRunning && !socksReachable)
             {
@@ -1342,8 +1382,8 @@ namespace NjuVpnTray
                     Key = "firewall_loopback",
                     Title = "Windows 防火墙回环放行",
                     Severity = CheckSeverity.Error,
-                    Summary = "实测 127.0.0.1:1080 握手超时！疑似被防火墙静默拦截",
-                    Detail = "点击右侧「一键放行」将仅放行 127.0.0.1 本机回环端口，绝不对外网暴露。",
+                    Summary = "实测 127.0.0.1:" + socksPort + " 探测失败！疑似被防火墙静默拦截",
+                    Detail = tunnelDetail + "\n点击右侧「一键放行」将仅放行 127.0.0.1 本机回环端口，绝不对外网暴露。",
                     ActionLabel = "一键放行",
                     ActionKey = "fix_firewall"
                 });
@@ -1370,18 +1410,18 @@ namespace NjuVpnTray
                     Key = "firewall_loopback",
                     Title = "Windows 防火墙回环放行",
                     Severity = CheckSeverity.Ok,
-                    Summary = vpnRunning ? "已配置最小权限回环放行，127.0.0.1:1080 实测畅通" : "已配置当前路径的 127.0.0.1 最小权限放行规则",
+                    Summary = vpnRunning ? ("已配置最小权限回环放行，127.0.0.1:" + socksPort + " 实测畅通 (" + tunnelMs + " ms)") : "已配置当前路径的 127.0.0.1 最小权限放行规则",
                     Detail = "",
                     ActionLabel = "",
                     ActionKey = ""
                 });
             }
 
-            // 5. 官方深信服 aTrust / EAIO 冲突检查
+            // 5. 官方深信服 aTrust / EAIO 冲突检查（含 aTrustXtunnel）
             List<string> atrustHits = new List<string>();
             try
             {
-                string[] badProcs = new string[] { "aTrustTray", "aTrustAgent", "aTrustService", "eaio_service", "SangforPWEx" };
+                string[] badProcs = new string[] { "aTrustTray", "aTrustAgent", "aTrustXtunnel", "aTrustService", "eaio_service", "SangforPWEx" };
                 Process[] allProcs = Process.GetProcesses();
                 for (int i = 0; i < allProcs.Length; i++)
                 {
@@ -1631,6 +1671,10 @@ namespace NjuVpnTray
         private readonly object _authErrLock = new object();
         private volatile bool _authFatalBlocked;
         private bool _authErrorNotifiedThisRun;
+        private readonly Queue<DateTime> _rapidKickTimestamps = new Queue<DateTime>();
+        private const int RapidKickWindowSeconds = 360;
+        private const int RapidKickThresholdCount = 3;
+        private const int RapidKickUptimeLimitSeconds = 150;
 
         private int _consecutiveKeepAliveFailures;
         private int _consecutiveNoNodeFailures;
@@ -1681,6 +1725,14 @@ namespace NjuVpnTray
                 LastAuthError = "";
                 LastAuthErrorTitle = "";
                 LastAuthErrorSummary = "";
+            }
+        }
+
+        public void ResetKickHistory()
+        {
+            lock (_authErrLock)
+            {
+                _rapidKickTimestamps.Clear();
             }
         }
 
@@ -2126,6 +2178,62 @@ namespace NjuVpnTray
             return "aTrust 网关拒绝了本次登录请求，程序已停止自动重试以保护账号安全。\n\n原始返回：\n" + line;
         }
 
+        private void HandleSessionInvalidated(string line)
+        {
+            bool triggerKickGuard = false;
+            int kickCount = 0;
+
+            double uptimeSec = _connectedSince != DateTime.MinValue
+                ? (DateTime.Now - _connectedSince).TotalSeconds
+                : 0.0;
+
+            if (uptimeSec > 0 && uptimeSec < RapidKickUptimeLimitSeconds)
+            {
+                lock (_authErrLock)
+                {
+                    DateTime now = DateTime.Now;
+                    // 与上次记录间隔至少 12 秒，避免同一轮多行 invalid SID 报错重复计数
+                    DateTime lastKick = DateTime.MinValue;
+                    foreach (DateTime dt in _rapidKickTimestamps) lastKick = dt;
+                    if (lastKick == DateTime.MinValue || (now - lastKick).TotalSeconds >= 12)
+                    {
+                        _rapidKickTimestamps.Enqueue(now);
+                    }
+                    while (_rapidKickTimestamps.Count > 0 && (now - _rapidKickTimestamps.Peek()).TotalSeconds > RapidKickWindowSeconds)
+                    {
+                        _rapidKickTimestamps.Dequeue();
+                    }
+                    kickCount = _rapidKickTimestamps.Count;
+                    if (kickCount >= RapidKickThresholdCount && !_authErrorNotifiedThisRun)
+                    {
+                        _authFatalBlocked = true;
+                        _authErrorNotifiedThisRun = true;
+                        LastAuthError = line;
+                        LastAuthErrorTitle = "多端并发互踢";
+                        LastAuthErrorSummary = "其他设备正在顶号（已避让暂停）";
+                        triggerKickGuard = true;
+                    }
+                }
+            }
+
+            if (triggerKickGuard)
+            {
+                Log("[KickGuard] 监测到 6 分钟内连续 " + kickCount + " 次短命会话被踢下线 (invalid SID)，判定同一学号正在另一台电脑频繁登录抢占！");
+                Action<string, string, string> errHandler = AuthFatalError;
+                if (errHandler != null)
+                {
+                    string detailMsg =
+                        "检测到您的南大学号正在另一台设备（如宿舍台式机 / 另一台笔记本）同时运行并反复自动重连，导致两端每隔约 1 分钟互相将对方踢下线（invalid SID）！\n\n" +
+                        "为彻底结束「乒乓互踢」，本机已自动暂停重连并将连接权让出。\n" +
+                        "建议仅在当前正在使用的电脑保持连接；若需本机恢复连接，请先断开另一台设备的 VPN，再点击「立即连接 VPN」。";
+                    try { errHandler("多端并发互踢", "其他设备正在顶号（已避让暂停）", detailMsg); } catch { }
+                }
+                return;
+            }
+
+            TriggerZombieRestart("服务端会话已注销/租期到期 (invalid SID/Session Expired)");
+        }
+
         private void HandleOutput(string line)
         {
             if (line == null) return;
@@ -2233,13 +2341,13 @@ namespace NjuVpnTray
                 }
             }
 
-            // 会话失效瞬时断言
+            // 会话失效瞬时断言 + 跨端并发互踢检测 (KickGuard)
             if (line.IndexOf("invalid SID", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("tcp tunnel authentication failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("ticket not found", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 line.IndexOf("session expired", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                TriggerZombieRestart("服务端会话已注销/租期到期 (invalid SID/Session Expired)");
+                HandleSessionInvalidated(line);
             }
 
             // 节点耗尽监测
@@ -2753,7 +2861,7 @@ namespace NjuVpnTray
 
             Label lblSub = new Label
             {
-                Text = "NJU-Connect v2.3.1  ·  aTrust 轻量零驱动通道",
+                Text = "NJU-Connect v2.3.2  ·  aTrust 轻量零驱动通道",
                 Left = 75,
                 Top = 50,
                 Width = 260,
@@ -3954,14 +4062,16 @@ namespace NjuVpnTray
         private void RunTunnelTestAsync()
         {
             _btnTestTunnel.Enabled = false;
-            _lblTunnelStatus.Text = "正在经由 127.0.0.1:1080 实测穿透 authserver.nju.edu.cn:443 ...";
+            int socksPort, httpPort;
+            EnvDoctor.GetConfiguredPorts(_scriptDir, out socksPort, out httpPort);
+            _lblTunnelStatus.Text = "正在经由 127.0.0.1:" + socksPort + " 实测穿透 authserver.nju.edu.cn:443 ...";
             _lblTunnelStatus.ForeColor = Color.FromArgb(106, 27, 154);
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 int ms;
                 string detail;
-                bool ok = EnvDoctor.TestEndToEndTunnel(out ms, out detail);
+                bool ok = EnvDoctor.TestEndToEndTunnel(socksPort, out ms, out detail);
                 try
                 {
                     if (!IsDisposed)
@@ -4172,7 +4282,7 @@ namespace NjuVpnTray
             }
             else
             {
-                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.3.1 已在后台静默启动，正在建立隧道...", ToolTipIcon.Info);
+                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.3.2 已在后台静默启动，正在建立隧道...", ToolTipIcon.Info);
             }
 
             // 启动后台静默环境哨兵（零打扰，仅发现高危隐患时提示并更新角标）
@@ -4266,14 +4376,18 @@ namespace NjuVpnTray
             {
                 try
                 {
-                    Thread.Sleep(1500);
+                    Thread.Sleep(1800);
                     if (_exiting || !_vpn.IsConnected) return;
 
-                    bool ok = EnvDoctor.TestSocks5Greeting(1080, 1200);
+                    int socksPort, httpPort;
+                    EnvDoctor.GetConfiguredPorts(_scriptDir, out socksPort, out httpPort);
+                    int elapsedMs;
+                    string detail;
+                    bool ok = EnvDoctor.TestEndToEndTunnel(socksPort, out elapsedMs, out detail);
                     if (!ok && !_firewallPromptedThisSession && _vpn.IsConnected)
                     {
                         _firewallPromptedThisSession = true;
-                        _vpn.Log("[EnvDoctor] 实测跨进程连接 127.0.0.1:1080 握手超时，疑似被 Windows 公用防火墙拦截！");
+                        _vpn.Log("[EnvDoctor] 实测跨进程连接 127.0.0.1:" + socksPort + " 失败（" + detail + "），疑似被 Windows 公用防火墙拦截！");
                         UpdateEnvAlertState(true, false);
                         if (_dashboard != null && !_dashboard.IsDisposed)
                         {
@@ -4281,7 +4395,7 @@ namespace NjuVpnTray
                             {
                                 DialogResult dr = MessageBox.Show(
                                     _dashboard,
-                                    "VPN 隧道已建立，但实测本机连接 127.0.0.1:1080 代理端口超时！\n\n" +
+                                    "VPN 隧道已建立，但实测本机连接 127.0.0.1:" + socksPort + " 代理端口失败！\n\n" +
                                     "这通常是由于 Windows 公用防火墙拦截了本地回环连接。\n" +
                                     "是否立即一键添加最小权限（仅限 127.0.0.1）防火墙放行规则？",
                                     "检测到本地防火墙拦截",
@@ -4293,10 +4407,12 @@ namespace NjuVpnTray
                                     bool fixedOk = EnvDoctor.RunElevatedSelfAction("--fix-firewall", out msg);
                                     if (fixedOk)
                                     {
-                                        bool retest = EnvDoctor.TestSocks5Greeting(1080, 1200);
+                                        int reMs;
+                                        string reDetail;
+                                        bool retest = EnvDoctor.TestEndToEndTunnel(socksPort, out reMs, out reDetail);
                                         MessageBox.Show(
                                             _dashboard,
-                                            retest ? "防火墙放行成功，且 127.0.0.1:1080 实测已恢复畅通！" : "防火墙规则已添加完成，如仍异常请点击「环境体检」排查。",
+                                            retest ? "防火墙放行成功，且 127.0.0.1:" + socksPort + " 实测已恢复畅通 (" + reMs + " ms)！" : "防火墙规则已添加完成，如仍异常请点击「环境体检」排查。",
                                             "防火墙自动修复",
                                             MessageBoxButtons.OK,
                                             MessageBoxIcon.Information);
@@ -4399,6 +4515,7 @@ namespace NjuVpnTray
         {
             _vpn.ResetBackoff();
             _vpn.ClearAuthError();
+            _vpn.ResetKickHistory();
             StartVpnInternal();
         }
 
@@ -4504,6 +4621,7 @@ namespace NjuVpnTray
         {
             _vpn.ResetBackoff();
             _vpn.ClearAuthError();
+            _vpn.ResetKickHistory();
             _vpn.Log("[GUI] 用户触发重新连接 VPN...");
             StopVpnInternal(false);
             StartVpnInternal();
