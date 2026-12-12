@@ -56,31 +56,36 @@ append: []
 delete: []
 ```
 
-### 3. Rules 模板（前置注入防回环与校内分流规则）
+### 3. Rules 模板（前置注入防回环、全量校内段与动态学术库规则）
 ```yaml
 prepend:
   - 'PROCESS-NAME,zju-connect.exe,DIRECT'
   - 'PROCESS-NAME,NjuVpnTray.exe,DIRECT'
   - 'DOMAIN,ztna.nju.edu.cn,DIRECT'
   - 'DOMAIN,vpn.nju.edu.cn,DIRECT'
+  - 'DOMAIN,mail.nju.edu.cn,DIRECT'
+  - 'DOMAIN-SUFFIX,atrust.nju.edu.cn,DIRECT'
   - 'IP-CIDR,219.219.118.0/24,DIRECT'
-  - 'DOMAIN-KEYWORD,lms,DIRECT'
-  - 'DOMAIN,www.nju.edu.cn,DIRECT'
-  - 'DOMAIN,jw.nju.edu.cn,DIRECT'
-  - 'DOMAIN,grawww.nju.edu.cn,DIRECT'
-  - 'DOMAIN,news.nju.edu.cn,DIRECT'
-  - 'DOMAIN,admission.nju.edu.cn,DIRECT'
   - 'DOMAIN-KEYWORD,selearning,南京大学'
   - 'IP-CIDR,202.119.32.0/19,南京大学,no-resolve'
   - 'IP-CIDR,172.16.0.0/12,南京大学,no-resolve'
   - 'IP-CIDR,10.0.0.0/8,南京大学,no-resolve'
   - 'IP-CIDR,210.28.0.0/16,南京大学,no-resolve'
+  - 'IP-CIDR,210.29.240.0/20,南京大学,no-resolve'
   - 'IP-CIDR,114.212.0.0/16,南京大学,no-resolve'
   - 'IP-CIDR,219.219.112.0/20,南京大学,no-resolve'
+  - 'IP-CIDR,58.192.32.0/20,南京大学,no-resolve'
+  - 'IP-CIDR,58.192.48.0/21,南京大学,no-resolve'
+  - 'IP-CIDR,58.193.224.0/19,南京大学,no-resolve'
+  - 'IP-CIDR,180.209.0.0/20,南京大学,no-resolve'
+  - 'IP-CIDR,202.38.2.0/23,南京大学,no-resolve'
   - 'DOMAIN-SUFFIX,nju.edu.cn,南京大学'
+  - 'RULE-SET,nju-academic,南京大学'
 append: []
 delete: []
 ```
+
+> **动态学术数据库规则集 (`nju-academic`)**：使用方式 A 预处理脚本会自动注入 `rule-providers.nju-academic`，直接从 `NjuVpnTray.exe` 内置 `http://127.0.0.1:1082/academic-rules.yaml` 拉取经清洗去重的南大图书馆校外学术数据库清单（知网、万方、IEEE、ScienceDirect、Springer 等），且 VPN 每次同步资源后会自动通过命名管道热刷新，无需重启 Clash。
 
 ---
 

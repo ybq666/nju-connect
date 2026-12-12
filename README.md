@@ -20,7 +20,7 @@
 
 在校外访问南京大学校内资源（统一身份认证、网上办事大厅、图书馆/知网、内网 GitLab 以及课题组 GPU 算力集群等）时，官方深信服 `aTrust` 客户端存在诸多痛点。**NJU-Connect** 基于优秀的开源协议核心 [`zju-connect`](https://github.com/Mythologyli/zju-connect)，专为南京大学新版 aTrust 网关（`vpn.nju.edu.cn`）打造了**单文件原生 Windows 桌面控制面板与全自动保活自愈引擎（`NjuVpnTray.exe`）**：
 
-| 对比维度 | 官方深信服 aTrust 客户端 | NJU-Connect v2.3 |
+| 对比维度 | 官方深信服 aTrust 客户端 | NJU-Connect v2.4 |
 | :--- | :--- | :--- |
 | **开箱体验** | 需下载百兆级安装程序、强制管理员权限安装驱动并重启 | **解压即用**：Release 完整包已内置官方核心；缺失核心时 GUI 自动拉取校验 |
 | **环境自愈** | 端口冲突/防火墙拦截黑盒报错，排查困难 | **内置环境体检与一键修复 (`EnvDoctor`)**：自动检测目录、端口、防火墙、Clash TUN 回环并支持一键 UAC 放行 |
@@ -63,6 +63,10 @@
 
 ## 核心特性
 
+- **智能 L3 双通道 + 学术库全自动分流 + Clash 双向联动 + 免踢 WebVPN (`v2.4.1`)**：
+  - 自动将服务端 `clientResource` 清洗为「**校内全量 L3 + 校外学术库 TCP**」双通道策略，解决 `selearning.nju.edu.cn` / `www.nju.edu.cn` / `jw.nju.edu.cn` 等校内网站走 TCP Tunnel 报 `tcp tunnel connection not allowed` 的顽疾，校内网站无论平时还是维护期均可原域名无感直达；
+  - 自动从服务端 250+ 学术资源清洗导出纯净学术数据库规则集（知网、万方、IEEE、ScienceDirect、Springer 等），经 `127.0.0.1:1082/academic-rules.yaml` 与动态 `/proxy.pac` 自动同步至 Clash（支持命名管道零重载热刷新）与纯 PAC 模式，查文献下论文全自动直享校内机构权限；
+  - 托盘通过 Clash Verge 命名管道在连接时自动将「南京大学」策略组切换为 `南京大学VPN`，并在手动断开、异常熔断或退出时自动切回 `DIRECT`；主界面与托盘同步提供一键 **「WebVPN 免踢入口」**（复用当前 `client_data.json` 会话注入隔离 Edge 窗口），彻底告别网页登录互踢。
 - **内置「环境体检与一键修复」引擎 (`EnvDoctor`)**：
   - 平时**零管理员权限、零打扰**，后台静默哨兵自动护航；点击主界面右上角「环境体检」随时执行 6 项全自动检查：运行目录与写权限（拦截压缩包未解压在 `%TEMP%` 直接运行）、核心引擎完整性、本地 `1080/1081/1082` 端口占用进程与 Windows Hyper-V/WSL 动态保留端口段冲突、Windows 防火墙回环放行状态、官方深信服 aTrust 冲突进程、Clash TUN 防回环规则检测；
   - **免外部脚本一键自愈**：检测到防火墙回环拦截、系统保留端口封死或 Clash 缺失防回环脚本时，直接内置 `--fix-firewall` / `--fix-dynamicport` 按需触发瞬态 UAC 一键修复，或安全注入/复制 Clash 脚本，并支持一键实测经由 `127.0.0.1:1080` 穿透至校内网关的端到端延迟。
@@ -84,7 +88,7 @@
 
 ### 第 1 步：下载解压，直接双击启动
 
-1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases/latest) 下载 **开箱即用完整包** `nju-connect-v2.3.2-win-x64.zip`（**已内置官方原版 `zju-connect.exe v1.3.1` 核心**、配置模板、分流规则、Clash 脚本与一键工具，**无需再去上游下载任何文件**）；
+1. 前往本仓库 [Releases](https://github.com/ybq666/nju-connect/releases/latest) 下载 **开箱即用完整包** `nju-connect-v2.4.1-win-x64.zip`（**已内置官方原版 `zju-connect.exe v1.3.1` 核心**、配置模板、分流规则、Clash 脚本与一键工具，**无需再去上游下载任何文件**）；
 2. 解压至任意不含中文空格的目录（如 `D:\nju-connect\`），直接双击运行 **`NjuVpnTray.exe`**；
    > 💡 如果你是通过 `git clone` 自行编译，或只下载了单个 `NjuVpnTray.exe`，同样无需手动下载——首次点击「立即连接 VPN」时，程序会自动从上游拉取核心并通过 SHA-256 校验后自动连接！
 

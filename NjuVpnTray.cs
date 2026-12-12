@@ -10,19 +10,21 @@ using System.IO.Compression;
 using System.Media;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("NJU-Connect 南京大学校园网 VPN")]
-[assembly: AssemblyDescription("南京大学校园网轻量级 aTrust VPN 图形化客户端、环境体检与 PAC 协同托盘")]
-[assembly: AssemblyVersion("2.3.2.0")]
-[assembly: AssemblyFileVersion("2.3.2.0")]
+[assembly: AssemblyDescription("南京大学校园网轻量级 aTrust VPN 图形化客户端、智能 L3 双通道、环境体检与 Clash 协同托盘")]
+[assembly: AssemblyVersion("2.4.1.0")]
+[assembly: AssemblyFileVersion("2.4.1.0")]
 
 namespace NjuVpnTray
 {
@@ -53,6 +55,38 @@ namespace NjuVpnTray
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool WriteFile(
+            IntPtr hFile,
+            byte[] lpBuffer,
+            uint nNumberOfBytesToWrite,
+            out uint lpNumberOfBytesWritten,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadFile(
+            IntPtr hFile,
+            byte[] lpBuffer,
+            uint nNumberOfBytesToRead,
+            out uint lpNumberOfBytesRead,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CancelIoEx(IntPtr hFile, IntPtr lpOverlapped);
 
         [DllImport("iphlpapi.dll", SetLastError = true)]
         private static extern uint GetExtendedTcpTable(
@@ -142,6 +176,137 @@ namespace NjuVpnTray
                 InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0);
             }
             catch { }
+        }
+
+        /// <summary>
+        /// 通过 Windows 命名管道向 Clash Verge / Mihomo 内核发送本地 HTTP API 请求（内置硬超时保护，防止关机或管道挂起阻塞）
+        /// </summary>
+        public static bool SendNamedPipeHttp(string pipePath, string method, string path, string bodyJson, string secret, out int statusCode, out string responseBody)
+        {
+            return SendNamedPipeHttp(pipePath, method, path, bodyJson, secret, 1500, out statusCode, out responseBody);
+        }
+
+        public static bool SendNamedPipeHttp(string pipePath, string method, string path, string bodyJson, string secret, int timeoutMs, out int statusCode, out string responseBody)
+        {
+            statusCode = 0;
+            responseBody = "";
+            if (string.IsNullOrEmpty(pipePath)) return false;
+
+            const uint GENERIC_READ = 0x80000000;
+            const uint GENERIC_WRITE = 0x40000000;
+            const uint OPEN_EXISTING = 3;
+            IntPtr INVALID_HANDLE = new IntPtr(-1);
+
+            IntPtr handle = CreateFileW(pipePath, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (handle == IntPtr.Zero || handle == INVALID_HANDLE) return false;
+
+            int localCode = 0;
+            string localBody = "";
+            bool localOk = false;
+            int closed = 0;
+
+            Thread worker = new Thread(() =>
+            {
+                try
+                {
+                    byte[] bodyBytes = string.IsNullOrEmpty(bodyJson) ? new byte[0] : Encoding.UTF8.GetBytes(bodyJson);
+                    StringBuilder hdr = new StringBuilder();
+                    hdr.Append(method).Append(" ").Append(path).Append(" HTTP/1.1\r\n");
+                    hdr.Append("Host: localhost\r\n");
+                    if (!string.IsNullOrEmpty(secret))
+                    {
+                        hdr.Append("Authorization: Bearer ").Append(secret).Append("\r\n");
+                    }
+                    hdr.Append("Content-Type: application/json\r\n");
+                    hdr.Append("Content-Length: ").Append(bodyBytes.Length).Append("\r\n");
+                    hdr.Append("Connection: close\r\n\r\n");
+
+                    byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr.ToString());
+                    byte[] fullReq = new byte[hdrBytes.Length + bodyBytes.Length];
+                    Buffer.BlockCopy(hdrBytes, 0, fullReq, 0, hdrBytes.Length);
+                    if (bodyBytes.Length > 0) Buffer.BlockCopy(bodyBytes, 0, fullReq, hdrBytes.Length, bodyBytes.Length);
+
+                    uint written;
+                    if (!WriteFile(handle, fullReq, (uint)fullReq.Length, out written, IntPtr.Zero)) return;
+
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        byte[] buf = new byte[8192];
+                        uint read;
+                        while (ReadFile(handle, buf, (uint)buf.Length, out read, IntPtr.Zero) && read > 0)
+                        {
+                            ms.Write(buf, 0, (int)read);
+                        }
+                        string raw = Encoding.UTF8.GetString(ms.ToArray());
+                        int sep = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                        string head = sep >= 0 ? raw.Substring(0, sep) : raw;
+                        string tail = sep >= 0 ? raw.Substring(sep + 4) : "";
+
+                        Match sm = Regex.Match(head, @"HTTP/\d\.\d\s+(\d{3})");
+                        if (sm.Success) int.TryParse(sm.Groups[1].Value, out localCode);
+
+                        if (head.IndexOf("Transfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            localBody = DecodeChunkedText(tail);
+                        }
+                        else
+                        {
+                            localBody = tail;
+                        }
+                        localOk = localCode > 0;
+                    }
+                }
+                catch
+                {
+                    localOk = false;
+                }
+                finally
+                {
+                    if (Interlocked.Exchange(ref closed, 1) == 0)
+                    {
+                        try { CloseHandle(handle); } catch { }
+                    }
+                }
+            });
+            worker.IsBackground = true;
+            worker.Start();
+
+            int waitMs = timeoutMs > 100 ? timeoutMs : 1500;
+            if (!worker.Join(waitMs))
+            {
+                try { CancelIoEx(handle, IntPtr.Zero); } catch { }
+                if (Interlocked.Exchange(ref closed, 1) == 0)
+                {
+                    try { CloseHandle(handle); } catch { }
+                }
+                return false;
+            }
+
+            statusCode = localCode;
+            responseBody = localBody;
+            return localOk;
+        }
+
+        private static string DecodeChunkedText(string chunked)
+        {
+            if (string.IsNullOrEmpty(chunked)) return "";
+            StringBuilder sb = new StringBuilder();
+            int pos = 0;
+            while (pos < chunked.Length)
+            {
+                int nl = chunked.IndexOf("\r\n", pos, StringComparison.Ordinal);
+                if (nl < 0) break;
+                string sizeHex = chunked.Substring(pos, nl - pos).Trim();
+                int semi = sizeHex.IndexOf(';');
+                if (semi >= 0) sizeHex = sizeHex.Substring(0, semi).Trim();
+                int len;
+                if (!int.TryParse(sizeHex, System.Globalization.NumberStyles.HexNumber, null, out len) || len <= 0) break;
+                int dataStart = nl + 2;
+                if (dataStart + len > chunked.Length) len = chunked.Length - dataStart;
+                sb.Append(chunked, dataStart, len);
+                pos = dataStart + len + 2;
+            }
+            return sb.ToString();
         }
 
         public static void CreateShortcut(string shortcutPath, string targetPath, string arguments, string workingDir, string iconLocation, string description)
@@ -236,6 +401,9 @@ namespace NjuVpnTray
         public string ServerAddress = "vpn.nju.edu.cn";
         public string SocksBind = "127.0.0.1:1080";
         public string HttpBind = "127.0.0.1:1081";
+        public string ServerPort = "443";
+        public string ClientDataFile = "";
+        public string DeviceId = "";
     }
 
     internal static class ConfigHelper
@@ -282,10 +450,19 @@ namespace NjuVpnTray
                     data.ServerAddress = ExtractTomlString(text, "server_address", "vpn.nju.edu.cn");
                     data.SocksBind = ExtractTomlString(text, "socks_bind", "127.0.0.1:1080");
                     data.HttpBind = ExtractTomlString(text, "http_bind", "127.0.0.1:1081");
+                    data.ServerPort = ExtractTomlIntString(text, "server_port", "443");
+                    data.ClientDataFile = ExtractTomlString(text, "client_data_file", "");
+                    data.DeviceId = ExtractTomlString(text, "device_id", "");
                 }
             }
             catch { }
             return data;
+        }
+
+        private static string ExtractTomlIntString(string content, string key, string fallback)
+        {
+            Match m = Regex.Match(content, @"(?m)^\s*" + Regex.Escape(key) + @"\s*=\s*(\d+)");
+            return m.Success ? m.Groups[1].Value : fallback;
         }
 
         public static void SaveCredentials(string configPath, string scriptDir, string username, string password)
@@ -320,6 +497,1380 @@ namespace NjuVpnTray
 
     #endregion
 
+    #region 智能 L3 双通道、Clash 策略同步与免踢 WebVPN
+
+    internal sealed class ClientCookieItem
+    {
+        public string Host = "";
+        public string Scheme = "https";
+        public string Name = "";
+        public string Value = "";
+    }
+
+    internal enum SmartL3PrepStatus
+    {
+        Ready,
+        SessionExpired,
+        NetworkUnreachable,
+        Failed
+    }
+
+    internal static class SmartL3ResourceManager
+    {
+        private const string AtrustUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) aTrustTray/2.4.10.50 Chrome/83.0.4103.94 Electron/9.0.2 Safari/537.36 aTrustTray-Linux-Plat-Ubuntu-x64 SPCClientType";
+        public const string AcademicRulesFileName = "nju-academic-rules.yaml";
+
+        // 严禁误纳入学术数据库分流的公共基础设施、被墙服务、通用 CDN、广告埋点、网盘与免费开放预印本
+        private static readonly string[] AcademicExcludedSuffixes = new string[]
+        {
+            "nju.edu.cn",
+            "google.com", "googleapis.com", "gstatic.com", "google-analytics.com", "googletagmanager.com", "doubleclick.net",
+            "cloudflare.com", "cloudflareinsights.com", "jsdelivr.net", "unpkg.com", "fontawesome.com",
+            "hotjar.com", "hotjar.io", "cookielaw.org", "onetrust.com", "osano.com", "feathr.co",
+            "linkedin.com", "licdn.com", "zendesk.com", "amazonaws.com",
+            "baidu.com", "gtimg.com", "qcloud.com", "bytegoofy.com", "bytescm.com", "bytedance.net", "aliyuncs.com",
+            "arxiv.org"
+        };
+
+        private static readonly string[] AcademicExcludedSubstrings = new string[]
+        {
+            "snowplow-collector.", "googleads.", "stats.g."
+        };
+
+        // 首次冷启动尚未登录拉取 resource_l3.json 时的内置精选学术数据库规则兜底（确保 1082/academic-rules.yaml 永不 404）
+        public static readonly string[] FallbackAcademicSuffixes = new string[]
+        {
+            "acm.org", "acs.org", "aip.org", "ams.org", "aps.org", "ascelibrary.org",
+            "cas.org", "chaoxing.com", "clarivate.com", "cnki.net", "cqvip.com",
+            "duxiu.com", "ebsco.com", "elsevier.com", "ieee.org", "jstor.org",
+            "nature.com", "oxfordjournals.org", "proquest.com", "rsc.org",
+            "sagepub.com", "sciencedirect.com", "scopus.com", "springer.com",
+            "tandfonline.com", "wanfangdata.com.cn", "webofscience.com", "wiley.com"
+        };
+
+        public static readonly string[] FallbackAcademicExacts = new string[]
+        {
+            "academic.oup.com"
+        };
+
+        private struct Ipv4Range
+        {
+            public uint Start;
+            public uint End;
+        }
+
+        public static string ResolveClientDataPath(string scriptDir, string configPath)
+        {
+            VpnConfigData cfg = ConfigHelper.Load(configPath);
+            string raw = cfg.ClientDataFile;
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                string norm = raw.Replace('/', '\\');
+                if (Path.IsPathRooted(norm)) return norm;
+                return Path.GetFullPath(Path.Combine(scriptDir, norm));
+            }
+            return Path.Combine(scriptDir, "client_data.json");
+        }
+
+        public static bool TryReadClientSession(string scriptDir, string configPath, out string sid, out string deviceId, out List<ClientCookieItem> cookies)
+        {
+            sid = "";
+            deviceId = "";
+            cookies = new List<ClientCookieItem>();
+            try
+            {
+                string cdPath = ResolveClientDataPath(scriptDir, configPath);
+                if (!File.Exists(cdPath)) return false;
+
+                string raw = File.ReadAllText(cdPath, Encoding.UTF8);
+                JavaScriptSerializer js = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+                Dictionary<string, object> root = js.DeserializeObject(raw) as Dictionary<string, object>;
+                if (root == null) return false;
+
+                object devObj;
+                if (root.TryGetValue("device_id", out devObj) && devObj != null)
+                {
+                    deviceId = devObj.ToString().Trim();
+                }
+                if (string.IsNullOrEmpty(deviceId))
+                {
+                    deviceId = ConfigHelper.Load(configPath).DeviceId;
+                }
+
+                object ckObj;
+                if (root.TryGetValue("cookies", out ckObj))
+                {
+                    System.Collections.IList list = ckObj as System.Collections.IList;
+                    if (list != null)
+                    {
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            Dictionary<string, object> item = list[i] as Dictionary<string, object>;
+                            if (item == null) continue;
+                            string name = GetDictString(item, "name");
+                            string val = GetDictString(item, "value");
+                            if (string.IsNullOrEmpty(name)) continue;
+                            ClientCookieItem c = new ClientCookieItem
+                            {
+                                Host = GetDictString(item, "host"),
+                                Scheme = string.IsNullOrEmpty(GetDictString(item, "scheme")) ? "https" : GetDictString(item, "scheme"),
+                                Name = name,
+                                Value = val
+                            };
+                            cookies.Add(c);
+                            if (string.Equals(name, "sid", StringComparison.Ordinal)) sid = val;
+                        }
+                    }
+                }
+                return !string.IsNullOrEmpty(sid) && !string.IsNullOrEmpty(deviceId);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool TryPrepareSmartL3(string scriptDir, string configPath, Action<string> log, out string sid, out string deviceId, out string resourceFilePath)
+        {
+            SmartL3PrepStatus status;
+            return TryPrepareSmartL3(scriptDir, configPath, log, out sid, out deviceId, out resourceFilePath, out status) == SmartL3PrepStatus.Ready;
+        }
+
+        public static SmartL3PrepStatus TryPrepareSmartL3(string scriptDir, string configPath, Action<string> log, out string sid, out string deviceId, out string resourceFilePath, out SmartL3PrepStatus status)
+        {
+            resourceFilePath = Path.Combine(scriptDir, "resource_l3.json");
+            status = SmartL3PrepStatus.SessionExpired;
+            List<ClientCookieItem> cookies;
+            if (!TryReadClientSession(scriptDir, configPath, out sid, out deviceId, out cookies) || cookies.Count == 0)
+            {
+                return status;
+            }
+
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                VpnConfigData cfg = ConfigHelper.Load(configPath);
+                string serverHost = string.IsNullOrWhiteSpace(cfg.ServerAddress) ? "vpn.nju.edu.cn" : cfg.ServerAddress.Trim();
+                string portSuffix = (string.IsNullOrWhiteSpace(cfg.ServerPort) || cfg.ServerPort == "443") ? "" : (":" + cfg.ServerPort);
+                string baseUrl = "https://" + serverHost + portSuffix;
+
+                StringBuilder ckSb = new StringBuilder();
+                for (int i = 0; i < cookies.Count; i++)
+                {
+                    if (i > 0) ckSb.Append("; ");
+                    ckSb.Append(cookies[i].Name).Append("=").Append(cookies[i].Value);
+                }
+                string cookieHeader = ckSb.ToString();
+
+                // 1. 校验当前会话是否仍在线，并获取 CSRF Token（严格 Proxy=null 绕过代理直连网关）
+                string authUrl = baseUrl + "/passport/v1/public/authConfig?clientType=SDPClient&platform=Linux&lang=en-US";
+                string authJson = HttpRequestDirect(authUrl, "GET", null, cookieHeader, null, 6000);
+                if (string.IsNullOrEmpty(authJson))
+                {
+                    status = SmartL3PrepStatus.Failed;
+                    return status;
+                }
+
+                JavaScriptSerializer js = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+                Dictionary<string, object> authObj = js.DeserializeObject(authJson) as Dictionary<string, object>;
+                if (authObj == null || GetDictInt(authObj, "code", -1) != 0)
+                {
+                    status = SmartL3PrepStatus.SessionExpired;
+                    return status;
+                }
+
+                Dictionary<string, object> authData = GetDict(authObj, "data");
+                if (authData == null || GetDictInt(authData, "isLogin", 0) != 1)
+                {
+                    status = SmartL3PrepStatus.SessionExpired;
+                    return status;
+                }
+
+                string csrf = GetDictString(authData, "csrf");
+                if (string.IsNullOrEmpty(csrf))
+                {
+                    Dictionary<string, object> sec = GetDict(authData, "security");
+                    if (sec != null)
+                    {
+                        csrf = GetDictString(sec, "csrfToken");
+                        if (string.IsNullOrEmpty(csrf)) csrf = GetDictString(sec, "csrf");
+                    }
+                }
+
+                // 2. 拉取服务端完整资源策略并转换为「校内 L3 + 学术库 TCP」智能双通道规则表
+                string resUrl = baseUrl + "/controller/v1/user/clientResource?clientType=SDPClient&platform=Linux&lang=en-US";
+                string reqBody = "{\"resourceType\":{\"sdpPolicy\":{},\"appList\":{},\"favoriteAppList\":{},\"featureCenter\":{},\"uemSpace\":{\"params\":{\"action\":\"login\"}}}}";
+                Dictionary<string, string> extraHeaders = new Dictionary<string, string>();
+                if (!string.IsNullOrEmpty(csrf)) extraHeaders["x-csrf-token"] = csrf;
+                extraHeaders["x-sdp-traceid"] = Guid.NewGuid().ToString("N").Substring(0, 16);
+
+                string rawResourceJson = HttpRequestDirect(resUrl, "POST", reqBody, cookieHeader, extraHeaders, 8000);
+                if (string.IsNullOrEmpty(rawResourceJson))
+                {
+                    status = SmartL3PrepStatus.Failed;
+                    return status;
+                }
+
+                string transformedJson;
+                int cleanedCount;
+                if (!TransformClientResourceJson(rawResourceJson, out transformedJson, out cleanedCount))
+                {
+                    status = SmartL3PrepStatus.Failed;
+                    return status;
+                }
+
+                string tmpPath = resourceFilePath + ".tmp";
+                File.WriteAllText(tmpPath, transformedJson, new UTF8Encoding(false));
+                if (File.Exists(resourceFilePath))
+                {
+                    try { File.Delete(resourceFilePath); } catch { }
+                }
+                File.Move(tmpPath, resourceFilePath);
+
+                int academicRuleCount;
+                bool acadExported = ExportAcademicRulesFromJson(scriptDir, transformedJson, out academicRuleCount);
+
+                if (log != null)
+                {
+                    string extra = acadExported ? ("，同步导出学术库分流规则 " + academicRuleCount + " 条") : "";
+                    log("[SmartL3] 已生成「校内全量 L3 + 学术数据库 TCP」双通道资源表（清理冲突校内静态条目 " + cleanedCount + " 条" + extra + "）");
+                }
+                if (acadExported)
+                {
+                    ClashAutoSync.TryRefreshRuleProviderAsync("nju-academic", log);
+                }
+                status = SmartL3PrepStatus.Ready;
+                return status;
+            }
+            catch (WebException wex)
+            {
+                bool isNetErr = IsNetworkWebException(wex);
+                status = isNetErr ? SmartL3PrepStatus.NetworkUnreachable : SmartL3PrepStatus.Failed;
+                if (log != null)
+                {
+                    log(isNetErr
+                        ? ("[SmartL3] 网关网络暂不可达（" + wex.Message + "），跳过本次无效重登并等待退避重试")
+                        : ("[SmartL3] 预检/拉取智能资源失败，将回退常规认证启动: " + wex.Message));
+                }
+                return status;
+            }
+            catch (Exception ex)
+            {
+                status = SmartL3PrepStatus.Failed;
+                if (log != null) log("[SmartL3] 预检/拉取智能资源失败，将回退常规认证启动: " + ex.Message);
+                return status;
+            }
+        }
+
+        public static bool IsNetworkWebException(WebException wex)
+        {
+            if (wex == null) return false;
+            return wex.Status == WebExceptionStatus.Timeout ||
+                   wex.Status == WebExceptionStatus.ConnectFailure ||
+                   wex.Status == WebExceptionStatus.NameResolutionFailure ||
+                   wex.Status == WebExceptionStatus.ConnectionClosed ||
+                   wex.Status == WebExceptionStatus.KeepAliveFailure ||
+                   wex.Status == WebExceptionStatus.ReceiveFailure ||
+                   wex.Status == WebExceptionStatus.SendFailure;
+        }
+
+        public static bool IsExcludedAcademicHost(string rawHost)
+        {
+            if (string.IsNullOrWhiteSpace(rawHost)) return true;
+            string h = rawHost.Trim().ToLowerInvariant();
+            if (h.StartsWith("*.")) h = h.Substring(2);
+            if (string.IsNullOrEmpty(h) || h.IndexOf('*') >= 0 || h.IndexOf('/') >= 0 || h.IndexOf(':') >= 0 || h.IndexOf(' ') >= 0) return true;
+            if (h.IndexOf('.') < 0) return true;
+
+            IPAddress ip;
+            if (IPAddress.TryParse(h, out ip)) return true;
+
+            for (int i = 0; i < AcademicExcludedSubstrings.Length; i++)
+            {
+                if (h.IndexOf(AcademicExcludedSubstrings[i], StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            for (int i = 0; i < AcademicExcludedSuffixes.Length; i++)
+            {
+                string ex = AcademicExcludedSuffixes[i];
+                if (string.Equals(h, ex, StringComparison.OrdinalIgnoreCase) ||
+                    h.EndsWith("." + ex, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool ExtractAcademicHostsFromJson(string resourceJson, out List<string> suffixes, out List<string> exacts)
+        {
+            suffixes = new List<string>();
+            exacts = new List<string>();
+            if (string.IsNullOrWhiteSpace(resourceJson)) return false;
+
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+                Dictionary<string, object> root = js.DeserializeObject(resourceJson) as Dictionary<string, object>;
+                if (root == null) return false;
+
+                Dictionary<string, object> data = GetDict(root, "data");
+                Dictionary<string, object> appList = GetDict(data, "appList");
+                Dictionary<string, object> appListData = GetDict(appList, "data");
+                System.Collections.IList appInfoList = GetList(appListData, "appInfo");
+                if (appInfoList == null) return false;
+
+                HashSet<string> rawSuffixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                HashSet<string> rawExacts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                for (int i = 0; i < appInfoList.Count; i++)
+                {
+                    Dictionary<string, object> cat = appInfoList[i] as Dictionary<string, object>;
+                    System.Collections.IList apps = GetList(cat, "apps");
+                    if (apps == null) continue;
+                    for (int j = 0; j < apps.Count; j++)
+                    {
+                        Dictionary<string, object> app = apps[j] as Dictionary<string, object>;
+                        if (app == null) continue;
+                        if (!string.Equals(GetDictString(app, "accessModel"), "L3VPN", StringComparison.Ordinal)) continue;
+
+                        string name = GetDictString(app, "name");
+                        if (string.Equals(name, "校内全量地址", StringComparison.Ordinal) ||
+                            string.Equals(name, "学术通道IP集合", StringComparison.Ordinal) ||
+                            name.StartsWith("内网DNS", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        System.Collections.IList addrs = GetList(app, "addressList");
+                        if (addrs == null) continue;
+                        for (int k = 0; k < addrs.Count; k++)
+                        {
+                            Dictionary<string, object> ad = addrs[k] as Dictionary<string, object>;
+                            if (ad == null) continue;
+                            string host = GetDictString(ad, "host").Trim().ToLowerInvariant();
+                            if (IsExcludedAcademicHost(host)) continue;
+
+                            if (host.StartsWith("*."))
+                            {
+                                rawSuffixes.Add(host.Substring(2));
+                            }
+                            else
+                            {
+                                rawExacts.Add(host);
+                            }
+                        }
+                    }
+                }
+
+                // 1. 压缩冗余子后缀（例如已有 cnki.net 则剔除 sub.cnki.net）
+                List<string> prunedSuffixes = new List<string>();
+                foreach (string s in rawSuffixes)
+                {
+                    if (!HasParentSuffix(s, rawSuffixes, false)) prunedSuffixes.Add(s);
+                }
+                prunedSuffixes.Sort(StringComparer.OrdinalIgnoreCase);
+
+                HashSet<string> finalSuffixSet = new HashSet<string>(prunedSuffixes, StringComparer.OrdinalIgnoreCase);
+
+                // 2. 剔除已被 DOMAIN-SUFFIX 覆盖的精确域名
+                List<string> prunedExacts = new List<string>();
+                foreach (string d in rawExacts)
+                {
+                    if (!HasParentSuffix(d, finalSuffixSet, true)) prunedExacts.Add(d);
+                }
+                prunedExacts.Sort(StringComparer.OrdinalIgnoreCase);
+
+                suffixes = prunedSuffixes;
+                exacts = prunedExacts;
+                return suffixes.Count > 0 || exacts.Count > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool HasParentSuffix(string domain, HashSet<string> suffixSet, bool includeSelf)
+        {
+            if (includeSelf && suffixSet.Contains(domain)) return true;
+            int dot = domain.IndexOf('.');
+            while (dot > 0 && dot < domain.Length - 1)
+            {
+                string parent = domain.Substring(dot + 1);
+                if (suffixSet.Contains(parent)) return true;
+                dot = domain.IndexOf('.', dot + 1);
+            }
+            return false;
+        }
+
+        public static string BuildAcademicRulesYaml(List<string> suffixes, List<string> exacts)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("# NJU-Connect 自动生成的南大图书馆校外学术数据库分流规则集 (Mihomo classical)");
+            sb.AppendLine("# 已自动过滤公共 CDN / 被墙服务 / 广告埋点 / 网盘并做后缀去重");
+            sb.AppendLine("payload:");
+            if (suffixes != null)
+            {
+                for (int i = 0; i < suffixes.Count; i++)
+                {
+                    sb.Append("  - DOMAIN-SUFFIX,").AppendLine(suffixes[i]);
+                }
+            }
+            if (exacts != null)
+            {
+                for (int i = 0; i < exacts.Count; i++)
+                {
+                    sb.Append("  - DOMAIN,").AppendLine(exacts[i]);
+                }
+            }
+            return sb.ToString();
+        }
+
+        public static string GetFallbackAcademicRulesYaml()
+        {
+            return BuildAcademicRulesYaml(new List<string>(FallbackAcademicSuffixes), new List<string>(FallbackAcademicExacts));
+        }
+
+        public static bool ExportAcademicRulesFromJson(string scriptDir, string resourceJson, out int ruleCount)
+        {
+            ruleCount = 0;
+            List<string> suffixes, exacts;
+            if (!ExtractAcademicHostsFromJson(resourceJson, out suffixes, out exacts)) return false;
+
+            string yaml = BuildAcademicRulesYaml(suffixes, exacts);
+            string targetPath = Path.Combine(scriptDir, AcademicRulesFileName);
+            string tmpPath = targetPath + ".tmp";
+            File.WriteAllText(tmpPath, yaml, new UTF8Encoding(false));
+            if (File.Exists(targetPath))
+            {
+                try { File.Delete(targetPath); } catch { }
+            }
+            File.Move(tmpPath, targetPath);
+            ruleCount = suffixes.Count + exacts.Count;
+            return true;
+        }
+
+        public static void EnsureAcademicRulesSyncedFromDisk(string scriptDir, Action<string> log)
+        {
+            try
+            {
+                string resPath = Path.Combine(scriptDir, "resource_l3.json");
+                string yamlPath = Path.Combine(scriptDir, AcademicRulesFileName);
+                if (!File.Exists(resPath)) return;
+                if (File.Exists(yamlPath) && File.GetLastWriteTimeUtc(yamlPath) >= File.GetLastWriteTimeUtc(resPath)) return;
+
+                string raw = File.ReadAllText(resPath, Encoding.UTF8);
+                int count;
+                if (ExportAcademicRulesFromJson(scriptDir, raw, out count) && log != null)
+                {
+                    log("[SmartL3] 已根据本地资源缓存自动生成学术数据库分流规则集 (" + count + " 条)");
+                }
+            }
+            catch { }
+        }
+
+        public static void LoadAcademicDomainsForPac(string scriptDir, out List<string> suffixes, out List<string> exacts)
+        {
+            suffixes = new List<string>();
+            exacts = new List<string>();
+            try
+            {
+                string yamlPath = Path.Combine(scriptDir, AcademicRulesFileName);
+                if (File.Exists(yamlPath))
+                {
+                    string[] lines = File.ReadAllLines(yamlPath, Encoding.UTF8);
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string t = lines[i].Trim();
+                        if (t.StartsWith("- DOMAIN-SUFFIX,", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string v = t.Substring("- DOMAIN-SUFFIX,".Length).Trim();
+                            if (!string.IsNullOrEmpty(v)) suffixes.Add(v);
+                        }
+                        else if (t.StartsWith("- DOMAIN,", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string v = t.Substring("- DOMAIN,".Length).Trim();
+                            if (!string.IsNullOrEmpty(v)) exacts.Add(v);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (suffixes.Count == 0 && exacts.Count == 0)
+            {
+                suffixes.AddRange(FallbackAcademicSuffixes);
+                exacts.AddRange(FallbackAcademicExacts);
+            }
+        }
+
+        private static bool TransformClientResourceJson(string rawJson, out string transformedJson, out int cleanedCount)
+        {
+            transformedJson = "";
+            cleanedCount = 0;
+
+            JavaScriptSerializer js = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+            Dictionary<string, object> root = js.DeserializeObject(rawJson) as Dictionary<string, object>;
+            if (root == null || GetDictInt(root, "code", -1) != 0) return false;
+
+            Dictionary<string, object> data = GetDict(root, "data");
+            Dictionary<string, object> appList = GetDict(data, "appList");
+            Dictionary<string, object> appListData = GetDict(appList, "data");
+            System.Collections.IList appInfoList = GetList(appListData, "appInfo");
+            if (appInfoList == null) return false;
+
+            List<Ipv4Range> campusRanges = new List<Ipv4Range>();
+            List<Dictionary<string, object>> l3Apps = new List<Dictionary<string, object>>();
+
+            // Pass 1: 收集全部 L3VPN 应用，并从「校内全量地址」提取校内网段、开启 L3 优先
+            for (int i = 0; i < appInfoList.Count; i++)
+            {
+                Dictionary<string, object> cat = appInfoList[i] as Dictionary<string, object>;
+                System.Collections.IList apps = GetList(cat, "apps");
+                if (apps == null) continue;
+                for (int j = 0; j < apps.Count; j++)
+                {
+                    Dictionary<string, object> app = apps[j] as Dictionary<string, object>;
+                    if (app == null) continue;
+                    if (!string.Equals(GetDictString(app, "accessModel"), "L3VPN", StringComparison.Ordinal)) continue;
+                    l3Apps.Add(app);
+
+                    string name = GetDictString(app, "name");
+                    if (string.Equals(name, "校内全量地址", StringComparison.Ordinal))
+                    {
+                        app["enableTCPPrefL3"] = true;
+                        System.Collections.IList addrs = GetList(app, "addressList");
+                        if (addrs != null)
+                        {
+                            for (int k = 0; k < addrs.Count; k++)
+                            {
+                                Dictionary<string, object> ad = addrs[k] as Dictionary<string, object>;
+                                if (ad == null) continue;
+                                Ipv4Range rng;
+                                if (TryParseIpv4Target(GetDictString(ad, "host"), out rng))
+                                {
+                                    campusRanges.Add(rng);
+                                }
+                            }
+                        }
+                    }
+                    else if (name.StartsWith("内网DNS", StringComparison.Ordinal))
+                    {
+                        app["enableTCPPrefL3"] = true;
+                    }
+                }
+            }
+
+            if (campusRanges.Count == 0)
+            {
+                string[] fallbacks = new string[]
+                {
+                    "10.0.0.0/12", "10.16.0.0/12", "10.32.0.0/12", "10.48.0.0/12",
+                    "114.212.0.0/16", "172.16.0.0/12", "180.209.0.0/20",
+                    "202.119.32.0/19", "210.28.128.0/20", "210.29.240.0/20",
+                    "219.219.112.0/20", "58.192.32.0/20", "58.192.48.0/21", "58.193.224.0/19"
+                };
+                for (int f = 0; f < fallbacks.Length; f++)
+                {
+                    Ipv4Range rng;
+                    if (TryParseIpv4Target(fallbacks[f], out rng)) campusRanges.Add(rng);
+                }
+            }
+
+            // Pass 2: 其余数据库应用保持 TCP Tunnel，并剔除与校内网段重叠的静态 IP 项以免抢走 L3 匹配
+            for (int i = 0; i < l3Apps.Count; i++)
+            {
+                Dictionary<string, object> app = l3Apps[i];
+                string name = GetDictString(app, "name");
+                if (string.Equals(name, "校内全量地址", StringComparison.Ordinal) ||
+                    string.Equals(name, "学术通道IP集合", StringComparison.Ordinal) ||
+                    name.StartsWith("内网DNS", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                app["enableTCPPrefL3"] = false;
+                System.Collections.IList addrs = GetList(app, "addressList");
+                if (addrs == null) continue;
+
+                List<object> kept = new List<object>();
+                for (int k = 0; k < addrs.Count; k++)
+                {
+                    Dictionary<string, object> ad = addrs[k] as Dictionary<string, object>;
+                    if (ad == null) continue;
+
+                    string host = GetDictString(ad, "host");
+                    uint hostIp;
+                    if (TryParseSingleIpv4(host, out hostIp) && IsInRanges(hostIp, campusRanges))
+                    {
+                        cleanedCount++;
+                        continue;
+                    }
+
+                    System.Collections.IList ipList = GetList(ad, "ip");
+                    if (ipList != null && ipList.Count > 0)
+                    {
+                        int v4Total = 0;
+                        int v4Campus = 0;
+                        for (int m = 0; m < ipList.Count; m++)
+                        {
+                            string ipStr = ipList[m] != null ? ipList[m].ToString() : "";
+                            uint parsedIp;
+                            if (TryParseSingleIpv4(ipStr, out parsedIp))
+                            {
+                                v4Total++;
+                                if (IsInRanges(parsedIp, campusRanges)) v4Campus++;
+                            }
+                        }
+                        if (v4Total > 0 && v4Campus == v4Total)
+                        {
+                            cleanedCount++;
+                            continue;
+                        }
+                    }
+
+                    kept.Add(ad);
+                }
+                app["addressList"] = kept.ToArray();
+            }
+
+            transformedJson = js.Serialize(root);
+            return !string.IsNullOrEmpty(transformedJson);
+        }
+
+        private static bool TryParseSingleIpv4(string text, out uint ipVal)
+        {
+            ipVal = 0;
+            if (string.IsNullOrEmpty(text)) return false;
+            IPAddress addr;
+            if (!IPAddress.TryParse(text.Trim(), out addr) || addr.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = addr.GetAddressBytes();
+            ipVal = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+            return true;
+        }
+
+        private static bool TryParseIpv4Target(string text, out Ipv4Range range)
+        {
+            range = new Ipv4Range();
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            string s = text.Trim();
+            int slash = s.IndexOf('/');
+            if (slash > 0)
+            {
+                uint baseIp;
+                int prefix;
+                if (TryParseSingleIpv4(s.Substring(0, slash), out baseIp) &&
+                    int.TryParse(s.Substring(slash + 1), out prefix) && prefix >= 0 && prefix <= 32)
+                {
+                    uint mask = prefix == 0 ? 0u : (0xFFFFFFFFu << (32 - prefix));
+                    range.Start = baseIp & mask;
+                    range.End = range.Start | (~mask);
+                    return true;
+                }
+                return false;
+            }
+            int dash = s.IndexOf('-');
+            if (dash > 0)
+            {
+                uint a, b;
+                if (TryParseSingleIpv4(s.Substring(0, dash), out a) &&
+                    TryParseSingleIpv4(s.Substring(dash + 1), out b) && a <= b)
+                {
+                    range.Start = a;
+                    range.End = b;
+                    return true;
+                }
+                return false;
+            }
+            uint single;
+            if (TryParseSingleIpv4(s, out single))
+            {
+                range.Start = single;
+                range.End = single;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool IsInRanges(uint ipVal, List<Ipv4Range> ranges)
+        {
+            for (int i = 0; i < ranges.Count; i++)
+            {
+                if (ipVal >= ranges[i].Start && ipVal <= ranges[i].End) return true;
+            }
+            return false;
+        }
+
+        private static string HttpRequestDirect(string url, string method, string body, string cookieHeader, Dictionary<string, string> headers, int timeoutMs)
+        {
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = method;
+            req.Proxy = null; // 严禁经由本地 Clash/PAC 防止回环
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.UserAgent = AtrustUserAgent;
+            if (!string.IsNullOrEmpty(cookieHeader)) req.Headers["Cookie"] = cookieHeader;
+            if (headers != null)
+            {
+                foreach (KeyValuePair<string, string> kv in headers)
+                {
+                    req.Headers[kv.Key] = kv.Value;
+                }
+            }
+            if (body != null)
+            {
+                req.ContentType = "application/json;charset=utf-8";
+                byte[] bytes = Encoding.UTF8.GetBytes(body);
+                req.ContentLength = bytes.Length;
+                using (Stream st = req.GetRequestStream())
+                {
+                    st.Write(bytes, 0, bytes.Length);
+                }
+            }
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (Stream rs = resp.GetResponseStream())
+            using (StreamReader sr = new StreamReader(rs, Encoding.UTF8))
+            {
+                return sr.ReadToEnd();
+            }
+        }
+
+        private static Dictionary<string, object> GetDict(Dictionary<string, object> d, string key)
+        {
+            if (d == null) return null;
+            object val;
+            return d.TryGetValue(key, out val) ? val as Dictionary<string, object> : null;
+        }
+
+        private static System.Collections.IList GetList(Dictionary<string, object> d, string key)
+        {
+            if (d == null) return null;
+            object val;
+            return d.TryGetValue(key, out val) ? val as System.Collections.IList : null;
+        }
+
+        private static string GetDictString(Dictionary<string, object> d, string key)
+        {
+            if (d == null) return "";
+            object val;
+            return (d.TryGetValue(key, out val) && val != null) ? val.ToString() : "";
+        }
+
+        private static int GetDictInt(Dictionary<string, object> d, string key, int fallback)
+        {
+            if (d == null) return fallback;
+            object val;
+            if (!d.TryGetValue(key, out val) || val == null) return fallback;
+            int n;
+            return int.TryParse(val.ToString(), out n) ? n : fallback;
+        }
+    }
+
+    internal static class ClashAutoSync
+    {
+        public static void TrySetNjuGroupAsync(bool useVpn, Action<string> log)
+        {
+            ThreadPool.QueueUserWorkItem(_ => TrySetNjuGroup(useVpn, log));
+        }
+
+        public static void TryRefreshRuleProviderAsync(string providerName, Action<string> log)
+        {
+            ThreadPool.QueueUserWorkItem(_ => TryRefreshRuleProvider(providerName, log));
+        }
+
+        /// <summary>
+        /// 通知正在运行的 Clash / Mihomo 内核热刷新指定 rule-provider（如 nju-academic），零重载秒生效
+        /// </summary>
+        public static bool TryRefreshRuleProvider(string providerName, Action<string> log)
+        {
+            if (string.IsNullOrWhiteSpace(providerName)) return false;
+            string path = "/providers/rules/" + Uri.EscapeDataString(providerName.Trim());
+            try
+            {
+                List<KeyValuePair<string, string>> pipes = DiscoverMihomoPipes();
+                for (int i = 0; i < pipes.Count; i++)
+                {
+                    int code;
+                    string body;
+                    if (Win32Native.SendNamedPipeHttp(pipes[i].Key, "PUT", path, "", pipes[i].Value, 2500, out code, out body) &&
+                        (code == 204 || code == 200))
+                    {
+                        if (log != null) log("[ClashSync] 已热刷新学术数据库规则集 (" + providerName + ")");
+                        return true;
+                    }
+                }
+
+                string httpCtrl, httpSecret;
+                DiscoverMihomoHttpController(out httpCtrl, out httpSecret);
+                if (!string.IsNullOrEmpty(httpCtrl) && Win32Native.TestLocalPortOpen(ExtractPort(httpCtrl, 9097), 80))
+                {
+                    string url = "http://" + httpCtrl + path;
+                    int httpCode;
+                    SendLocalHttpWithCode(url, "PUT", "", httpSecret, out httpCode);
+                    if (httpCode == 204 || httpCode == 200)
+                    {
+                        if (log != null) log("[ClashSync] 已通过本地控制器热刷新学术数据库规则集 (" + providerName + ")");
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool TrySetNjuGroup(bool useVpn, Action<string> log)
+        {
+            string target = useVpn ? "南京大学VPN" : "DIRECT";
+            string encodedGroup = "%E5%8D%97%E4%BA%AC%E5%A4%A7%E5%AD%A6";
+            try
+            {
+                // 1. 优先尝试 Clash Verge Service / 桌面本地命名管道
+                List<KeyValuePair<string, string>> pipes = DiscoverMihomoPipes();
+                for (int i = 0; i < pipes.Count; i++)
+                {
+                    string pipePath = pipes[i].Key;
+                    string secret = pipes[i].Value;
+                    int code;
+                    string body;
+                    if (!Win32Native.SendNamedPipeHttp(pipePath, "GET", "/proxies/" + encodedGroup, null, secret, out code, out body) || code != 200)
+                    {
+                        continue;
+                    }
+                    if (!GroupNeedsSwitch(body, target)) return true;
+
+                    string putBody = "{\"name\":\"" + (useVpn ? "南京大学VPN" : "DIRECT") + "\"}";
+                    int putCode;
+                    string putResp;
+                    if (Win32Native.SendNamedPipeHttp(pipePath, "PUT", "/proxies/" + encodedGroup, putBody, secret, out putCode, out putResp) &&
+                        (putCode == 204 || putCode == 200))
+                    {
+                        if (log != null) log("[ClashSync] 已自动将「南京大学」策略组切换为「" + target + "」");
+                        return true;
+                    }
+                }
+
+                // 2. 回退 127.0.0.1:9097 REST API
+                string httpCtrl, httpSecret;
+                DiscoverMihomoHttpController(out httpCtrl, out httpSecret);
+                if (!string.IsNullOrEmpty(httpCtrl) && Win32Native.TestLocalPortOpen(ExtractPort(httpCtrl, 9097), 80))
+                {
+                    string url = "http://" + httpCtrl + "/proxies/" + encodedGroup;
+                    string getBody = SendLocalHttp(url, "GET", null, httpSecret);
+                    if (!string.IsNullOrEmpty(getBody) && GroupNeedsSwitch(getBody, target))
+                    {
+                        SendLocalHttp(url, "PUT", "{\"name\":\"" + target + "\"}", httpSecret);
+                        if (log != null) log("[ClashSync] 已通过本地控制器将「南京大学」策略组切换为「" + target + "」");
+                    }
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool GroupNeedsSwitch(string proxyJson, string target)
+        {
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> obj = js.DeserializeObject(proxyJson) as Dictionary<string, object>;
+                if (obj == null) return false;
+                object nowObj, allObj;
+                string now = (obj.TryGetValue("now", out nowObj) && nowObj != null) ? nowObj.ToString() : "";
+                if (string.Equals(now, target, StringComparison.Ordinal)) return false;
+
+                System.Collections.IList all = obj.TryGetValue("all", out allObj) ? allObj as System.Collections.IList : null;
+                if (all == null) return false;
+                for (int i = 0; i < all.Count; i++)
+                {
+                    if (all[i] != null && string.Equals(all[i].ToString(), target, StringComparison.Ordinal)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static List<KeyValuePair<string, string>> DiscoverMihomoPipes()
+        {
+            List<KeyValuePair<string, string>> res = new List<KeyValuePair<string, string>>();
+            HashSet<string> seenPipeAndSecret = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<KeyValuePair<string, string>> configEntries = new List<KeyValuePair<string, string>>();
+            List<string> secrets = new List<string>();
+            HashSet<string> seenSecrets = new HashSet<string>(StringComparer.Ordinal);
+
+            List<string> cfgFiles = new List<string>();
+            try
+            {
+                string svcUsers = @"C:\ProgramData\clash-verge-service\users";
+                if (Directory.Exists(svcUsers))
+                {
+                    cfgFiles.AddRange(Directory.GetFiles(svcUsers, "config.yaml", SearchOption.AllDirectories));
+                }
+            }
+            catch { }
+
+            try
+            {
+                string clashDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "io.github.clash-verge-rev.clash-verge-rev");
+                string vergeYaml = Path.Combine(clashDir, "clash-verge.yaml");
+                if (File.Exists(vergeYaml)) cfgFiles.Add(vergeYaml);
+                string cfgYaml = Path.Combine(clashDir, "config.yaml");
+                if (File.Exists(cfgYaml)) cfgFiles.Add(cfgYaml);
+            }
+            catch { }
+
+            for (int i = 0; i < cfgFiles.Count; i++)
+            {
+                try
+                {
+                    string text = File.ReadAllText(cfgFiles[i], Encoding.UTF8);
+                    Match ms = Regex.Match(text, @"(?m)^\s*secret:\s*(.*)$");
+                    string secret = ms.Success ? ms.Groups[1].Value.Trim().Trim('\'', '"') : "";
+                    if (seenSecrets.Add(secret)) secrets.Add(secret);
+
+                    Match mp = Regex.Match(text, @"(?m)^\s*external-controller-pipe:\s*(.+)$");
+                    if (!mp.Success) continue;
+                    string pipe = mp.Groups[1].Value.Trim().Trim('\'', '"');
+                    if (string.IsNullOrEmpty(pipe)) continue;
+                    configEntries.Add(new KeyValuePair<string, string>(pipe, secret));
+                }
+                catch { }
+            }
+            if (secrets.Count == 0) secrets.Add("");
+
+            // 1. 先枚举当前系统中真实存活的 Mihomo / Clash 命名管道（解决 config.yaml 写 sidecar-release 但实际运行 production 管道的问题）
+            try
+            {
+                string[] livePipes = Directory.GetFiles(@"\\.\pipe\");
+                for (int i = 0; i < livePipes.Length; i++)
+                {
+                    string raw = livePipes[i];
+                    if (string.IsNullOrEmpty(raw)) continue;
+                    if (raw.IndexOf("verge-mihomo", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        raw.IndexOf("mihomo", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        continue;
+                    }
+                    string pipePath = raw.StartsWith(@"\\.\pipe\", StringComparison.OrdinalIgnoreCase)
+                        ? raw
+                        : @"\\.\pipe\" + Path.GetFileName(raw);
+
+                    // 优先配对与管道名后缀一致的配置 secret
+                    for (int c = 0; c < configEntries.Count; c++)
+                    {
+                        if (seenPipeAndSecret.Add(pipePath + "|" + configEntries[c].Value))
+                        {
+                            res.Add(new KeyValuePair<string, string>(pipePath, configEntries[c].Value));
+                        }
+                    }
+                    for (int s = 0; s < secrets.Count; s++)
+                    {
+                        if (seenPipeAndSecret.Add(pipePath + "|" + secrets[s]))
+                        {
+                            res.Add(new KeyValuePair<string, string>(pipePath, secrets[s]));
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 2. 补充配置文件中记录的管道及 sidecar-release / production 兄弟管道名
+            for (int i = 0; i < configEntries.Count; i++)
+            {
+                string pipe = configEntries[i].Key;
+                string secret = configEntries[i].Value;
+                if (seenPipeAndSecret.Add(pipe + "|" + secret))
+                {
+                    res.Add(new KeyValuePair<string, string>(pipe, secret));
+                }
+                if (pipe.IndexOf("-sidecar-release-", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    string alt = Regex.Replace(pipe, "-sidecar-release-", "-production-", RegexOptions.IgnoreCase);
+                    if (seenPipeAndSecret.Add(alt + "|" + secret)) res.Add(new KeyValuePair<string, string>(alt, secret));
+                }
+            }
+            return res;
+        }
+
+        private static void DiscoverMihomoHttpController(out string ctrl, out string secret)
+        {
+            ctrl = "127.0.0.1:9097";
+            secret = "";
+            try
+            {
+                string clashDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "io.github.clash-verge-rev.clash-verge-rev");
+                string cfgYaml = Path.Combine(clashDir, "config.yaml");
+                if (File.Exists(cfgYaml))
+                {
+                    string text = File.ReadAllText(cfgYaml, Encoding.UTF8);
+                    Match mc = Regex.Match(text, @"(?m)^\s*external-controller:\s*(.+)$");
+                    if (mc.Success)
+                    {
+                        string v = mc.Groups[1].Value.Trim().Trim('\'', '"');
+                        if (!string.IsNullOrEmpty(v)) ctrl = v;
+                    }
+                    Match ms = Regex.Match(text, @"(?m)^\s*secret:\s*(.*)$");
+                    if (ms.Success) secret = ms.Groups[1].Value.Trim().Trim('\'', '"');
+                }
+            }
+            catch { }
+        }
+
+        private static int ExtractPort(string hostPort, int fallback)
+        {
+            int idx = hostPort.LastIndexOf(':');
+            int p;
+            return (idx >= 0 && int.TryParse(hostPort.Substring(idx + 1), out p)) ? p : fallback;
+        }
+
+        private static string SendLocalHttp(string url, string method, string body, string secret)
+        {
+            int code;
+            return SendLocalHttpWithCode(url, method, body, secret, out code);
+        }
+
+        private static string SendLocalHttpWithCode(string url, string method, string body, string secret, out int statusCode)
+        {
+            statusCode = 0;
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = method;
+                req.Proxy = null;
+                req.Timeout = 1500;
+                if (!string.IsNullOrEmpty(secret)) req.Headers["Authorization"] = "Bearer " + secret;
+                if (body != null)
+                {
+                    req.ContentType = "application/json";
+                    byte[] b = Encoding.UTF8.GetBytes(body);
+                    req.ContentLength = b.Length;
+                    using (Stream st = req.GetRequestStream()) st.Write(b, 0, b.Length);
+                }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    statusCode = (int)resp.StatusCode;
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        return sr.ReadToEnd();
+                    }
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+    }
+
+    internal static class WebVpnLauncher
+    {
+        private static int _activeCdpPort;
+        private static readonly object _launchLock = new object();
+
+        public static string FindBrowserPath()
+        {
+            string[] candidates = new string[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Google\Chrome\Application\chrome.exe")
+            };
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                if (!string.IsNullOrEmpty(candidates[i]) && File.Exists(candidates[i])) return candidates[i];
+            }
+            return "";
+        }
+
+        public static string ConvertToWebVpnUrl(string rawUrl)
+        {
+            string u = (rawUrl ?? "").Trim();
+            if (string.IsNullOrEmpty(u)) return "https://vpn.nju.edu.cn/portal/";
+            if (!u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !u.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                u = "https://" + u;
+            }
+            Uri uri;
+            if (!Uri.TryCreate(u, UriKind.Absolute, out uri)) return "https://vpn.nju.edu.cn/portal/";
+            string host = uri.Host;
+            if (host.EndsWith(".atrust.nju.edu.cn", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(host, "vpn.nju.edu.cn", StringComparison.OrdinalIgnoreCase))
+            {
+                return uri.AbsoluteUri;
+            }
+            bool isHttps = string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase);
+            string encodedHost = host.Replace("-", "--").Replace(".", "-") + (isHttps ? "-s" : "") + ".atrust.nju.edu.cn";
+            return "https://" + encodedHost + uri.PathAndQuery + uri.Fragment;
+        }
+
+        public static void OpenWebVpnPortalAsync(string scriptDir, string configPath, string targetUrl, Action<string> log, Action<string> onError)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string err;
+                if (!TryOpenWebVpnWindow(scriptDir, configPath, targetUrl, log, out err))
+                {
+                    if (onError != null) onError(err);
+                }
+            });
+        }
+
+        public static bool TryOpenWebVpnWindow(string scriptDir, string configPath, string targetUrl, Action<string> log, out string errorMsg)
+        {
+            errorMsg = "";
+            string sid, devId;
+            List<ClientCookieItem> cookies;
+            if (!SmartL3ResourceManager.TryReadClientSession(scriptDir, configPath, out sid, out devId, out cookies) || cookies.Count == 0)
+            {
+                errorMsg = "尚未检测到有效的 VPN 登录凭证 (client_data.json)，请先连接 VPN 后再打开免踢 WebVPN。";
+                return false;
+            }
+
+            string browser = FindBrowserPath();
+            if (string.IsNullOrEmpty(browser))
+            {
+                errorMsg = "未检测到 Microsoft Edge 或 Chrome 浏览器，无法创建隔离 WebVPN 免踢窗口。";
+                return false;
+            }
+
+            string finalUrl = ConvertToWebVpnUrl(targetUrl);
+            string profileDir = Path.Combine(scriptDir, ".webvpn_profile");
+            Directory.CreateDirectory(profileDir);
+
+            lock (_launchLock)
+            {
+                try
+                {
+                    int port = TryReuseActiveCdpPort(profileDir);
+                    string wsUrl = "";
+
+                    if (port > 0)
+                    {
+                        wsUrl = CreateOrFindTargetWsUrl(port, true);
+                    }
+                    if (string.IsNullOrEmpty(wsUrl))
+                    {
+                        port = AllocateFreePort();
+                        string args =
+                            "--user-data-dir=\"" + profileDir + "\" " +
+                            "--remote-debugging-port=" + port + " " +
+                            "--disable-extensions --disable-sync --no-first-run --no-default-browser-check --new-window \"about:blank\"";
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = browser,
+                            Arguments = args,
+                            UseShellExecute = false
+                        });
+                        _activeCdpPort = port;
+
+                        DateTime deadline = DateTime.UtcNow.AddSeconds(7);
+                        while (DateTime.UtcNow < deadline)
+                        {
+                            wsUrl = CreateOrFindTargetWsUrl(port, false);
+                            if (!string.IsNullOrEmpty(wsUrl)) break;
+                            Thread.Sleep(200);
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(wsUrl))
+                    {
+                        errorMsg = "连接专属浏览器调试通道失败（若已有旧 WebVPN 窗口残留，可先关闭所有专用窗口后重试）。";
+                        return false;
+                    }
+
+                    InjectCookiesAndNavigate(wsUrl, cookies, finalUrl);
+                    if (log != null) log("[WebVPN] 已复用当前客户端会话无感免踢打开: " + finalUrl);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    errorMsg = "启动免踢 WebVPN 窗口失败: " + ex.Message;
+                    if (log != null) log("[WebVPN] " + errorMsg);
+                    return false;
+                }
+            }
+        }
+
+        private static int TryReuseActiveCdpPort(string profileDir)
+        {
+            List<int> ports = new List<int>();
+            if (_activeCdpPort > 0) ports.Add(_activeCdpPort);
+            try
+            {
+                string activeFile = Path.Combine(profileDir, "DevToolsActivePort");
+                if (File.Exists(activeFile))
+                {
+                    string[] lines = File.ReadAllLines(activeFile, Encoding.UTF8);
+                    int p;
+                    if (lines.Length > 0 && int.TryParse(lines[0].Trim(), out p) && p > 0 && !ports.Contains(p)) ports.Add(p);
+                }
+            }
+            catch { }
+
+            for (int i = 0; i < ports.Count; i++)
+            {
+                if (Win32Native.TestLocalPortOpen(ports[i], 120))
+                {
+                    string ver = LocalGet("http://127.0.0.1:" + ports[i] + "/json/version");
+                    if (!string.IsNullOrEmpty(ver)) return ports[i];
+                }
+            }
+            return 0;
+        }
+
+        private static string CreateOrFindTargetWsUrl(int port, bool createNewTab)
+        {
+            if (createNewTab)
+            {
+                string created = LocalRequest("http://127.0.0.1:" + port + "/json/new?about:blank", "PUT");
+                if (string.IsNullOrEmpty(created)) created = LocalGet("http://127.0.0.1:" + port + "/json/new?about:blank");
+                string wsNew = ExtractFirstWsUrl(created, false);
+                if (!string.IsNullOrEmpty(wsNew)) return wsNew;
+            }
+            string listJson = LocalGet("http://127.0.0.1:" + port + "/json/list");
+            string wsBlank = ExtractFirstWsUrl(listJson, true);
+            if (!string.IsNullOrEmpty(wsBlank)) return wsBlank;
+            return ExtractFirstWsUrl(listJson, false);
+        }
+
+        private static string ExtractFirstWsUrl(string json, bool blankOnly)
+        {
+            if (string.IsNullOrEmpty(json)) return "";
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                object obj = js.DeserializeObject(json);
+                Dictionary<string, object> single = obj as Dictionary<string, object>;
+                if (single != null)
+                {
+                    object ws;
+                    return (single.TryGetValue("webSocketDebuggerUrl", out ws) && ws != null) ? ws.ToString() : "";
+                }
+                System.Collections.IList arr = obj as System.Collections.IList;
+                if (arr != null)
+                {
+                    for (int i = 0; i < arr.Count; i++)
+                    {
+                        Dictionary<string, object> item = arr[i] as Dictionary<string, object>;
+                        if (item == null) continue;
+                        object tp, ws, urlObj;
+                        string pageUrl = (item.TryGetValue("url", out urlObj) && urlObj != null) ? urlObj.ToString() : "";
+                        if (blankOnly && !string.Equals(pageUrl, "about:blank", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (item.TryGetValue("type", out tp) && string.Equals(tp + "", "page", StringComparison.OrdinalIgnoreCase) &&
+                            item.TryGetValue("webSocketDebuggerUrl", out ws) && ws != null)
+                        {
+                            return ws.ToString();
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static void InjectCookiesAndNavigate(string wsUrl, List<ClientCookieItem> cookies, string targetUrl)
+        {
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            using (ClientWebSocket ws = new ClientWebSocket())
+            using (CancellationTokenSource cts = new CancellationTokenSource(8000))
+            {
+                try { ws.Options.Proxy = null; } catch { }
+                ws.ConnectAsync(new Uri(wsUrl), cts.Token).Wait(cts.Token);
+                SendWsText(ws, "{\"id\":1,\"method\":\"Network.enable\"}", cts.Token);
+
+                int msgId = 2;
+                for (int i = 0; i < cookies.Count; i++)
+                {
+                    ClientCookieItem c = cookies[i];
+                    Dictionary<string, object> p = new Dictionary<string, object>();
+                    p["name"] = c.Name;
+                    p["value"] = c.Value;
+                    p["domain"] = ".nju.edu.cn";
+                    p["path"] = "/";
+                    p["secure"] = true;
+                    p["url"] = "https://vpn.nju.edu.cn/";
+
+                    Dictionary<string, object> cmd = new Dictionary<string, object>();
+                    cmd["id"] = msgId++;
+                    cmd["method"] = "Network.setCookie";
+                    cmd["params"] = p;
+                    SendWsText(ws, js.Serialize(cmd), cts.Token);
+                }
+
+                int navId = msgId++;
+                Dictionary<string, object> navParams = new Dictionary<string, object>();
+                navParams["url"] = targetUrl;
+                Dictionary<string, object> navCmd = new Dictionary<string, object>();
+                navCmd["id"] = navId;
+                navCmd["method"] = "Page.navigate";
+                navCmd["params"] = navParams;
+                SendWsText(ws, js.Serialize(navCmd), cts.Token);
+
+                // 等待 Page.navigate 命令回执确认所有 setCookie 与导航请求已被内核接收
+                byte[] buf = new byte[8192];
+                StringBuilder msgBuf = new StringBuilder();
+                string ackNeedle = "\"id\":" + navId;
+                DateTime waitEnd = DateTime.UtcNow.AddMilliseconds(4000);
+                while (DateTime.UtcNow < waitEnd && ws.State == WebSocketState.Open)
+                {
+                    WebSocketReceiveResult rr = ws.ReceiveAsync(new ArraySegment<byte>(buf), cts.Token).Result;
+                    if (rr.MessageType == WebSocketMessageType.Close) break;
+                    if (rr.Count > 0) msgBuf.Append(Encoding.UTF8.GetString(buf, 0, rr.Count));
+                    if (rr.EndOfMessage)
+                    {
+                        string msg = msgBuf.ToString();
+                        msgBuf.Length = 0;
+                        if (msg.IndexOf(ackNeedle, StringComparison.Ordinal) >= 0) break;
+                    }
+                }
+                try { ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "ok", CancellationToken.None).Wait(500); } catch { }
+            }
+        }
+
+        private static void SendWsText(ClientWebSocket ws, string text, CancellationToken ct)
+        {
+            byte[] b = Encoding.UTF8.GetBytes(text);
+            ws.SendAsync(new ArraySegment<byte>(b), WebSocketMessageType.Text, true, ct).Wait(ct);
+        }
+
+        private static int AllocateFreePort()
+        {
+            TcpListener l = new TcpListener(IPAddress.Loopback, 0);
+            l.Start();
+            int port = ((IPEndPoint)l.LocalEndpoint).Port;
+            l.Stop();
+            return port;
+        }
+
+        private static string LocalGet(string url)
+        {
+            return LocalRequest(url, "GET");
+        }
+
+        private static string LocalRequest(string url, string method)
+        {
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = method;
+                req.Proxy = null;
+                req.Timeout = 1000;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    return sr.ReadToEnd();
+                }
+            }
+            catch
+            {
+                return "";
+            }
+        }
+    }
+
+    #endregion
+
     #region 内置 PAC 分发服务与 Clash 协同
 
     internal sealed class PacServer : IDisposable
@@ -333,15 +1884,16 @@ namespace NjuVpnTray
             "function FindProxyForURL(url, host) {\r\n" +
             "    var PROXY_NJU = \"PROXY 127.0.0.1:1081; SOCKS5 127.0.0.1:1080; SOCKS 127.0.0.1:1080; DIRECT\";\r\n" +
             "    if (isPlainHostName(host) || shExpMatch(host, \"127.*\") || shExpMatch(host, \"localhost\") || shExpMatch(host, \"192.168.*\") || isInNet(host, \"192.168.0.0\", \"255.255.0.0\")) return \"DIRECT\";\r\n" +
-            "    if (shExpMatch(host, \"*lms.nju.edu.cn\") || shExpMatch(host, \"*lms-identity.nju.edu.cn\") || shExpMatch(host, \"www.nju.edu.cn\") || shExpMatch(host, \"jw.nju.edu.cn\") || shExpMatch(host, \"grawww.nju.edu.cn\") || shExpMatch(host, \"news.nju.edu.cn\") || shExpMatch(host, \"admission.nju.edu.cn\") || shExpMatch(host, \"ztna.nju.edu.cn\") || shExpMatch(host, \"vpn.nju.edu.cn\") || isInNet(host, \"219.219.118.0\", \"255.255.255.0\")) return \"DIRECT\";\r\n" +
+            "    if (shExpMatch(host, \"ztna.nju.edu.cn\") || shExpMatch(host, \"vpn.nju.edu.cn\") || shExpMatch(host, \"mail.nju.edu.cn\") || shExpMatch(host, \"*.atrust.nju.edu.cn\") || isInNet(host, \"219.219.118.0\", \"255.255.255.0\")) return \"DIRECT\";\r\n" +
             "    if (shExpMatch(host, \"172.1[6-9].*\") || shExpMatch(host, \"172.2[0-9].*\") || shExpMatch(host, \"172.3[0-1].*\") || shExpMatch(host, \"10.*\") || isInNet(host, \"172.16.0.0\", \"255.240.0.0\") || isInNet(host, \"10.0.0.0\", \"255.0.0.0\")) return PROXY_NJU;\r\n" +
             "    if (shExpMatch(host, \"authserver.nju.edu.cn\") || shExpMatch(host, \"ehall.nju.edu.cn\") || shExpMatch(host, \"table.nju.edu.cn\") || shExpMatch(host, \"box.nju.edu.cn\") || shExpMatch(host, \"git.nju.edu.cn\") || shExpMatch(host, \"lib.nju.edu.cn\") || shExpMatch(host, \"nic.nju.edu.cn\") || shExpMatch(host, \"p.nju.edu.cn\")) return PROXY_NJU;\r\n" +
-            "    if (isInNet(host, \"202.119.32.0\", \"255.255.224.0\") || isInNet(host, \"210.28.0.0\", \"255.255.0.0\") || isInNet(host, \"114.212.0.0\", \"255.255.0.0\") || isInNet(host, \"219.219.112.0\", \"255.255.240.0\")) return PROXY_NJU;\r\n" +
+            "    if (isInNet(host, \"202.119.32.0\", \"255.255.224.0\") || isInNet(host, \"210.28.0.0\", \"255.255.0.0\") || isInNet(host, \"210.29.240.0\", \"255.255.240.0\") || isInNet(host, \"114.212.0.0\", \"255.255.0.0\") || isInNet(host, \"219.219.112.0\", \"255.255.240.0\") || isInNet(host, \"58.192.32.0\", \"255.255.240.0\") || isInNet(host, \"58.192.48.0\", \"255.255.248.0\") || isInNet(host, \"58.193.224.0\", \"255.255.224.0\") || isInNet(host, \"180.209.0.0\", \"255.255.240.0\") || isInNet(host, \"202.38.2.0\", \"255.255.254.0\")) return PROXY_NJU;\r\n" +
             "    if (shExpMatch(host, \"*.nju.edu.cn\")) return PROXY_NJU;\r\n" +
             "    return \"DIRECT\";\r\n" +
             "}\r\n";
 
         private readonly string _pacFilePath;
+        private readonly string _scriptDir;
         private readonly Action<string> _logger;
         private TcpListener _listener;
         private Thread _acceptThread;
@@ -354,6 +1906,7 @@ namespace NjuVpnTray
         public PacServer(string pacFilePath, Action<string> logger)
         {
             _pacFilePath = pacFilePath;
+            _scriptDir = Path.GetDirectoryName(pacFilePath) ?? AppDomain.CurrentDomain.BaseDirectory;
             _logger = logger;
         }
 
@@ -403,18 +1956,40 @@ namespace NjuVpnTray
                     client.SendTimeout = 2000;
                     using (NetworkStream stream = client.GetStream())
                     {
-                        byte[] buf = new byte[1024];
-                        int read = stream.Read(buf, 0, buf.Length);
-                        if (read <= 0) return;
+                        byte[] buf = new byte[4096];
+                        int totalRead = 0;
+                        string reqText = "";
+                        while (totalRead < buf.Length)
+                        {
+                            int n = stream.Read(buf, totalRead, buf.Length - totalRead);
+                            if (n <= 0) break;
+                            totalRead += n;
+                            reqText = Encoding.ASCII.GetString(buf, 0, totalRead);
+                            if (reqText.IndexOf("\r\n\r\n", StringComparison.Ordinal) >= 0) break;
+                        }
+                        if (totalRead <= 0) return;
 
-                        string reqLine = Encoding.ASCII.GetString(buf, 0, read);
-                        bool isHead = reqLine.StartsWith("HEAD ", StringComparison.OrdinalIgnoreCase);
+                        bool isHead = reqText.StartsWith("HEAD ", StringComparison.OrdinalIgnoreCase);
+                        string reqPath = ExtractRequestPath(reqText);
 
-                        string content = LoadPacContent();
+                        string contentType;
+                        string content;
+                        if (reqPath.StartsWith("/academic-rules.yaml", StringComparison.OrdinalIgnoreCase) ||
+                            reqPath.StartsWith("/academic.yaml", StringComparison.OrdinalIgnoreCase))
+                        {
+                            contentType = "text/yaml; charset=utf-8";
+                            content = LoadAcademicYamlContent();
+                        }
+                        else
+                        {
+                            contentType = "application/x-ns-proxy-autoconfig; charset=utf-8";
+                            content = BuildDynamicPacContent();
+                        }
+
                         byte[] bodyBytes = Encoding.UTF8.GetBytes(content);
                         string header =
                             "HTTP/1.1 200 OK\r\n" +
-                            "Content-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\n" +
+                            "Content-Type: " + contentType + "\r\n" +
                             "Cache-Control: no-cache, must-revalidate\r\n" +
                             "Content-Length: " + bodyBytes.Length + "\r\n" +
                             "Connection: close\r\n\r\n";
@@ -423,9 +1998,95 @@ namespace NjuVpnTray
                         stream.Write(headerBytes, 0, headerBytes.Length);
                         if (!isHead) stream.Write(bodyBytes, 0, bodyBytes.Length);
                         stream.Flush();
+                        try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
                     }
                 }
                 catch { }
+            }
+        }
+
+        private static string ExtractRequestPath(string reqText)
+        {
+            if (string.IsNullOrEmpty(reqText)) return "/";
+            int eol = reqText.IndexOf('\n');
+            string firstLine = eol > 0 ? reqText.Substring(0, eol).Trim() : reqText.Trim();
+            string[] parts = firstLine.Split(' ');
+            if (parts.Length >= 2)
+            {
+                string raw = parts[1];
+                int q = raw.IndexOf('?');
+                return q >= 0 ? raw.Substring(0, q) : raw;
+            }
+            return "/";
+        }
+
+        public string LoadAcademicYamlContent()
+        {
+            try
+            {
+                string yamlPath = Path.Combine(_scriptDir, SmartL3ResourceManager.AcademicRulesFileName);
+                if (File.Exists(yamlPath))
+                {
+                    string raw = File.ReadAllText(yamlPath, Encoding.UTF8);
+                    if (!string.IsNullOrWhiteSpace(raw) && raw.IndexOf("payload:", StringComparison.Ordinal) >= 0)
+                    {
+                        return raw;
+                    }
+                }
+            }
+            catch { }
+            return SmartL3ResourceManager.GetFallbackAcademicRulesYaml();
+        }
+
+        public string BuildDynamicPacContent()
+        {
+            string basePac = LoadPacContent();
+            try
+            {
+                List<string> suffixes, exacts;
+                SmartL3ResourceManager.LoadAcademicDomainsForPac(_scriptDir, out suffixes, out exacts);
+                if (suffixes.Count == 0 && exacts.Count == 0) return basePac;
+
+                int socksPort, httpPort;
+                EnvDoctor.GetConfiguredPorts(_scriptDir, out socksPort, out httpPort);
+                string proxyChain = "PROXY 127.0.0.1:" + httpPort + "; SOCKS5 127.0.0.1:" + socksPort + "; SOCKS 127.0.0.1:" + socksPort + "; DIRECT";
+
+                StringBuilder sb = new StringBuilder(basePac.Length + 4096);
+                sb.AppendLine(basePac);
+                sb.AppendLine();
+                sb.AppendLine("// === NJU-Connect 动态合并：南大图书馆校外学术数据库分流 ===");
+                sb.AppendLine("var __NJU_ORIG_FIND_PROXY = FindProxyForURL;");
+                sb.Append("var __NJU_ACAD_SUFFIX = [");
+                for (int i = 0; i < suffixes.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append('"').Append(suffixes[i].Replace("\\", "").Replace("\"", "")).Append('"');
+                }
+                sb.AppendLine("];");
+                sb.Append("var __NJU_ACAD_EXACT = {");
+                for (int i = 0; i < exacts.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append('"').Append(exacts[i].Replace("\\", "").Replace("\"", "")).Append("\":1");
+                }
+                sb.AppendLine("};");
+                sb.AppendLine("function FindProxyForURL(url, host) {");
+                sb.AppendLine("    var r = __NJU_ORIG_FIND_PROXY(url, host);");
+                sb.AppendLine("    if (r && r !== \"DIRECT\") return r;");
+                sb.AppendLine("    var h = (host || \"\").toLowerCase();");
+                sb.AppendLine("    if (!h) return r || \"DIRECT\";");
+                sb.AppendLine("    if (__NJU_ACAD_EXACT[h]) return \"" + proxyChain + "\";");
+                sb.AppendLine("    for (var i = 0; i < __NJU_ACAD_SUFFIX.length; i++) {");
+                sb.AppendLine("        var s = __NJU_ACAD_SUFFIX[i];");
+                sb.AppendLine("        if (h === s || (h.length > s.length && h.slice(-(s.length + 1)) === \".\" + s)) return \"" + proxyChain + "\";");
+                sb.AppendLine("    }");
+                sb.AppendLine("    return r || \"DIRECT\";");
+                sb.AppendLine("}");
+                return sb.ToString();
+            }
+            catch
+            {
+                return basePac;
             }
         }
 
@@ -441,7 +2102,7 @@ namespace NjuVpnTray
 
         public void SyncSystemProxy(bool vpnConnected, bool clashRunning)
         {
-            bool shouldEnable = vpnConnected && !clashRunning && _running;
+            bool shouldEnable = vpnConnected && !clashRunning && _running && !Environment.HasShutdownStarted;
             lock (_regLock)
             {
                 if (shouldEnable == _pacEnabledInReg) return;
@@ -794,27 +2455,39 @@ namespace NjuVpnTray
                 "      g.proxies = g.proxies.filter(p => p !== '南京大学VPN');\r\n" +
                 "    }\r\n" +
                 "  }\r\n" +
+                "  if (!config['rule-providers']) config['rule-providers'] = {};\r\n" +
+                "  config['rule-providers']['nju-academic'] = {\r\n" +
+                "    type: 'http',\r\n" +
+                "    behavior: 'classical',\r\n" +
+                "    url: 'http://127.0.0.1:1082/academic-rules.yaml',\r\n" +
+                "    path: './ruleset/nju-academic-rules.yaml',\r\n" +
+                "    proxy: 'DIRECT',\r\n" +
+                "    interval: 86400\r\n" +
+                "  };\r\n" +
                 "  if (!config.rules) config.rules = [];\r\n" +
                 "  const rulesToPrepend = [\r\n" +
                 "    'PROCESS-NAME,zju-connect.exe,DIRECT',\r\n" +
                 "    'PROCESS-NAME,NjuVpnTray.exe,DIRECT',\r\n" +
                 "    'DOMAIN,ztna.nju.edu.cn,DIRECT',\r\n" +
                 "    'DOMAIN,vpn.nju.edu.cn,DIRECT',\r\n" +
+                "    'DOMAIN,mail.nju.edu.cn,DIRECT',\r\n" +
+                "    'DOMAIN-SUFFIX,atrust.nju.edu.cn,DIRECT',\r\n" +
                 "    'IP-CIDR,219.219.118.0/24,DIRECT',\r\n" +
-                "    'DOMAIN-KEYWORD,lms,DIRECT',\r\n" +
-                "    'DOMAIN,www.nju.edu.cn,DIRECT',\r\n" +
-                "    'DOMAIN,jw.nju.edu.cn,DIRECT',\r\n" +
-                "    'DOMAIN,grawww.nju.edu.cn,DIRECT',\r\n" +
-                "    'DOMAIN,news.nju.edu.cn,DIRECT',\r\n" +
-                "    'DOMAIN,admission.nju.edu.cn,DIRECT',\r\n" +
                 "    'DOMAIN-KEYWORD,selearning,南京大学',\r\n" +
                 "    'IP-CIDR,202.119.32.0/19,南京大学,no-resolve',\r\n" +
                 "    'IP-CIDR,172.16.0.0/12,南京大学,no-resolve',\r\n" +
                 "    'IP-CIDR,10.0.0.0/8,南京大学,no-resolve',\r\n" +
                 "    'IP-CIDR,210.28.0.0/16,南京大学,no-resolve',\r\n" +
+                "    'IP-CIDR,210.29.240.0/20,南京大学,no-resolve',\r\n" +
                 "    'IP-CIDR,114.212.0.0/16,南京大学,no-resolve',\r\n" +
                 "    'IP-CIDR,219.219.112.0/20,南京大学,no-resolve',\r\n" +
-                "    'DOMAIN-SUFFIX,nju.edu.cn,南京大学'\r\n" +
+                "    'IP-CIDR,58.192.32.0/20,南京大学,no-resolve',\r\n" +
+                "    'IP-CIDR,58.192.48.0/21,南京大学,no-resolve',\r\n" +
+                "    'IP-CIDR,58.193.224.0/19,南京大学,no-resolve',\r\n" +
+                "    'IP-CIDR,180.209.0.0/20,南京大学,no-resolve',\r\n" +
+                "    'IP-CIDR,202.38.2.0/23,南京大学,no-resolve',\r\n" +
+                "    'DOMAIN-SUFFIX,nju.edu.cn,南京大学',\r\n" +
+                "    'RULE-SET,nju-academic,南京大学'\r\n" +
                 "  ];\r\n" +
                 "  for (let i = rulesToPrepend.length - 1; i >= 0; i--) {\r\n" +
                 "    const idx = config.rules.indexOf(rulesToPrepend[i]);\r\n" +
@@ -1627,6 +3300,21 @@ namespace NjuVpnTray
                 string scriptPath = Path.Combine(profilesDir, "Script.js");
                 string content = GetClashScriptContent(scriptDir);
                 File.WriteAllText(scriptPath, content, new UTF8Encoding(false));
+
+                // 预置学术规则缓存文件到 Clash ruleset 目录，防止首次冷启动时 1082 未就绪导致 Mihomo 加载报错
+                try
+                {
+                    string rulesetDir = Path.Combine(clashDir, "ruleset");
+                    Directory.CreateDirectory(rulesetDir);
+                    string targetRuleFile = Path.Combine(rulesetDir, SmartL3ResourceManager.AcademicRulesFileName);
+                    string localRuleFile = Path.Combine(scriptDir, SmartL3ResourceManager.AcademicRulesFileName);
+                    string yamlContent = File.Exists(localRuleFile)
+                        ? File.ReadAllText(localRuleFile, Encoding.UTF8)
+                        : SmartL3ResourceManager.GetFallbackAcademicRulesYaml();
+                    File.WriteAllText(targetRuleFile, yamlContent, new UTF8Encoding(false));
+                }
+                catch { }
+
                 message = "已成功写入 Clash 全局扩展脚本：\n" + scriptPath + "\n\n请在 Clash Verge 中点击一次订阅卡片以重载生效，并将「南京大学」策略组切换为「南京大学VPN」。";
                 return true;
             }
@@ -1667,6 +3355,14 @@ namespace NjuVpnTray
         private volatile bool _isStopping;
         private volatile bool _isConnected;
         private volatile bool _hadKeepAliveOkThisRun;
+        private volatile bool _isPreparingStart;
+        private volatile bool _isSwitchingToL3;
+        private volatile bool _launchedWithL3Resource;
+        private volatile bool _l3UpgradeAttemptedThisRun;
+        private int _startGeneration;
+
+        public bool IsL3DualChannel { get { return _launchedWithL3Resource; } }
+        public bool IsSwitchingToL3 { get { return _isSwitchingToL3; } }
 
         private readonly object _authErrLock = new object();
         private volatile bool _authFatalBlocked;
@@ -1687,8 +3383,14 @@ namespace NjuVpnTray
         public string BestNodeLatency { get; private set; }
         public string LastAuthError { get; private set; }
         private const int KeepAliveSilenceTimeoutSeconds = 240;
+        private const int ClockJumpResumeThresholdSeconds = 15;
         private volatile bool _hasKeepAliveUrl;
+        private volatile bool _isSystemSuspended;
         private DateTime _lastResumeTime = DateTime.MinValue;
+        private DateTime _lastWatchTickTime = DateTime.MinValue;
+        private int _resumeProbeInFlight;
+        private string _trustedDeviceIdCache = "";
+        private DateTime _lastTrustVerifiedTime = DateTime.MinValue;
 
         public string LastAuthErrorTitle { get; private set; }
         public string LastAuthErrorSummary { get; private set; }
@@ -1740,6 +3442,7 @@ namespace NjuVpnTray
         {
             get
             {
+                if (_isPreparingStart || _isSwitchingToL3) return true;
                 lock (_procLock)
                 {
                     try { return _process != null && !_process.HasExited; }
@@ -1748,7 +3451,7 @@ namespace NjuVpnTray
             }
         }
 
-        public bool IsConnected { get { return IsRunning && _isConnected; } }
+        public bool IsConnected { get { return _isSwitchingToL3 || (IsRunning && _isConnected); } }
 
         public void ResetBackoff()
         {
@@ -1892,7 +3595,14 @@ namespace NjuVpnTray
             _isConnected = false;
             _awaitingSms = false;
             _hadKeepAliveOkThisRun = false;
+            _isPreparingStart = true;
+            _isSwitchingToL3 = false;
+            _launchedWithL3Resource = false;
+            _l3UpgradeAttemptedThisRun = false;
+            int myGen = Interlocked.Increment(ref _startGeneration);
             _hasKeepAliveUrl = DetectKeepAliveConfigured(_configPath);
+            _isSystemSuspended = false;
+            _lastWatchTickTime = DateTime.MinValue;
             _consecutiveKeepAliveFailures = 0;
             _consecutiveNoNodeFailures = 0;
             _connectedSince = DateTime.MinValue;
@@ -1900,10 +3610,63 @@ namespace NjuVpnTray
             AssignedIp = "";
             BestNodeLatency = "";
 
+            Thread starter = new Thread(() =>
+            {
+                try
+                {
+                    string sid = "";
+                    string devId = "";
+                    string resFile = "";
+                    SmartL3PrepStatus prepStatus;
+                    SmartL3ResourceManager.TryPrepareSmartL3(_scriptDir, _configPath, Log, out sid, out devId, out resFile, out prepStatus);
+                    if (_isStopping || myGen != _startGeneration) return;
+
+                    // 明确检测到网关网络超时/不可达时，不再白起核心干等 25s，直接递增退避交由 Watchdog 等待网络恢复
+                    if (prepStatus == SmartL3PrepStatus.NetworkUnreachable)
+                    {
+                        Interlocked.Increment(ref _consecutiveStartFailures);
+                        return;
+                    }
+
+                    bool prepared = prepStatus == SmartL3PrepStatus.Ready;
+                    lock (_procLock)
+                    {
+                        if (_isStopping || myGen != _startGeneration) return;
+                        SpawnZjuConnectLocked(prepared ? sid : "", prepared ? devId : "", prepared ? resFile : "");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log("[VpnController] 启动核心异常: " + ex.Message);
+                }
+                finally
+                {
+                    _isPreparingStart = false;
+                }
+            });
+            starter.IsBackground = true;
+            starter.Start();
+        }
+
+        private void SpawnZjuConnectLocked(string sid, string deviceId, string resourceFilePath)
+        {
+            bool useSmartL3 = !string.IsNullOrEmpty(sid) && !string.IsNullOrEmpty(deviceId) && !string.IsNullOrEmpty(resourceFilePath) && File.Exists(resourceFilePath);
+            string args = "--config \"" + _configPath + "\"";
+            if (useSmartL3)
+            {
+                args += " --sid \"" + sid + "\" --device-id \"" + deviceId + "\" --resource-file \"" + resourceFilePath + "\"";
+                _launchedWithL3Resource = true;
+                Log("[SmartL3] 正在以「校内 L3 + 学术库 TCP」智能双通道模式启动核心...");
+            }
+            else
+            {
+                _launchedWithL3Resource = false;
+            }
+
             ProcessStartInfo psi = new ProcessStartInfo
             {
                 FileName = _exePath,
-                Arguments = "--config \"" + _configPath + "\"",
+                Arguments = args,
                 WorkingDirectory = _scriptDir,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
@@ -1916,26 +3679,74 @@ namespace NjuVpnTray
             ClearProxyEnvironment(psi);
 
             Process proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            proc.OutputDataReceived += (s, e) => HandleOutput(e.Data);
-            proc.ErrorDataReceived += (s, e) => HandleOutput(e.Data);
+            proc.OutputDataReceived += (s, e) => { if (ReferenceEquals(proc, _process)) HandleOutput(e.Data); };
+            proc.ErrorDataReceived += (s, e) => { if (ReferenceEquals(proc, _process)) HandleOutput(e.Data); };
             proc.Exited += (s, e) =>
             {
-                _isConnected = false;
-                _awaitingSms = false;
-                if (!_isStopping)
+                bool switching = _isSwitchingToL3 || !ReferenceEquals(proc, _process);
+                if (!switching)
+                {
+                    _isConnected = false;
+                    _awaitingSms = false;
+                }
+                if (!_isStopping && !switching)
                 {
                     if (!_hadKeepAliveOkThisRun) Interlocked.Increment(ref _consecutiveStartFailures);
                     try { Log("[VpnController] zju-connect 进程已退出 (ExitCode=" + proc.ExitCode + ")"); } catch { }
                 }
             };
 
-            lock (_procLock)
+            _process = proc;
+            _process.Start();
+            _process.BeginOutputReadLine();
+            _process.BeginErrorReadLine();
+        }
+
+        private void HotSwitchToSmartL3Async(int expectedGen)
+        {
+            Thread t = new Thread(() =>
             {
-                _process = proc;
-                _process.Start();
-                _process.BeginOutputReadLine();
-                _process.BeginErrorReadLine();
-            }
+                try
+                {
+                    // 略等 250ms 确保 zju-connect 已完成 client_data.json 落盘写入
+                    Thread.Sleep(250);
+                    if (_isStopping || expectedGen != _startGeneration) return;
+
+                    string sid, devId, resFile;
+                    if (!SmartL3ResourceManager.TryPrepareSmartL3(_scriptDir, _configPath, Log, out sid, out devId, out resFile))
+                    {
+                        AutoTrustDeviceAsync();
+                        return;
+                    }
+                    if (_isStopping || expectedGen != _startGeneration) return;
+
+                    _isSwitchingToL3 = true;
+                    Log("[SmartL3] 新登录凭据已就绪，正在 1 秒内无感升级至「校内 L3 + 数据库 TCP」双通道...");
+                    try
+                    {
+                        lock (_procLock)
+                        {
+                            if (_isStopping || expectedGen != _startGeneration) return;
+                            KillManagedAndOrphanLocked();
+                            _consecutiveKeepAliveFailures = 0;
+                            _consecutiveNoNodeFailures = 0;
+                            SpawnZjuConnectLocked(sid, devId, resFile);
+                        }
+                    }
+                    finally
+                    {
+                        _isSwitchingToL3 = false;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _isSwitchingToL3 = false;
+                    Log("[SmartL3] 无感切换异常，保持常规隧道运行: " + ex.Message);
+                    AutoTrustDeviceAsync();
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
         }
 
         public void TriggerZombieRestart(string reason)
@@ -1968,21 +3779,54 @@ namespace NjuVpnTray
             }
         }
 
+        public void NotifySystemSuspend()
+        {
+            _isSystemSuspended = true;
+        }
+
         public void NotifySystemResume()
         {
-            _lastResumeTime = DateTime.Now;
+            NotifySystemResume(DateTime.Now);
+        }
+
+        public void NotifySystemResume(DateTime now)
+        {
+            _isSystemSuspended = false;
+            _lastResumeTime = now;
+            _lastWatchTickTime = now;
         }
 
         /// <summary>
         /// 检测 zju-connect 隧道协程静默僵死（既无 KeepAlive: OK 也不输出报错）
-        /// 超过 240 秒无新心跳响应时自动触发无感自愈；支持未配置 keep_alive_url 豁免与休眠唤醒宽限防误判
+        /// 超过 240 秒无新心跳响应时自动触发无感自愈；支持未配置 keep_alive_url 豁免、休眠挂起暂停与时钟跳跃自动防抢跑保护
         /// </summary>
         public bool CheckKeepAliveSilence()
         {
-            if (_isStopping || !IsConnected || _awaitingSms) return false;
+            return CheckKeepAliveSilence(DateTime.Now, true);
+        }
+
+        public bool CheckKeepAliveSilence(DateTime now, bool triggerResumeProbeOnJump)
+        {
+            if (_isStopping || !IsConnected || _awaitingSms || _isSystemSuspended) return false;
             if (!_hadKeepAliveOkThisRun && !_hasKeepAliveUrl) return false;
 
-            if (_lastResumeTime != DateTime.MinValue && (DateTime.Now - _lastResumeTime).TotalSeconds < 20)
+            // 检测时钟跳跃（例如系统刚从休眠唤醒，WM_TIMER 比 PowerModes.Resume 早 1~2s 触发，或系统校时）
+            if (_lastWatchTickTime != DateTime.MinValue)
+            {
+                double tickGap = (now - _lastWatchTickTime).TotalSeconds;
+                if (tickGap >= ClockJumpResumeThresholdSeconds || tickGap < -5)
+                {
+                    NotifySystemResume(now);
+                    if (triggerResumeProbeOnJump && IsRunning)
+                    {
+                        ProbeAfterResumeAsync();
+                    }
+                    return false;
+                }
+            }
+            _lastWatchTickTime = now;
+
+            if (_lastResumeTime != DateTime.MinValue && (now - _lastResumeTime).TotalSeconds < 20)
             {
                 return false;
             }
@@ -1990,7 +3834,7 @@ namespace NjuVpnTray
             DateTime refTime = _lastKeepAliveOkTime != DateTime.MinValue ? _lastKeepAliveOkTime : _connectedSince;
             if (refTime == DateTime.MinValue) return false;
 
-            double silentSec = (DateTime.Now - refTime).TotalSeconds;
+            double silentSec = (now - refTime).TotalSeconds;
             if (silentSec >= KeepAliveSilenceTimeoutSeconds)
             {
                 TriggerZombieRestart("心跳静默超时（已连续 " + (int)silentSec + "s 无 KeepAlive: OK 响应，疑似隧道协程僵死）");
@@ -2002,6 +3846,8 @@ namespace NjuVpnTray
         public void ProbeAfterResumeAsync()
         {
             NotifySystemResume();
+            if (Interlocked.CompareExchange(ref _resumeProbeInFlight, 1, 0) != 0) return;
+
             Thread t = new Thread(() =>
             {
                 try
@@ -2010,50 +3856,28 @@ namespace NjuVpnTray
                     Thread.Sleep(3500);
                     if (_isStopping || !IsRunning) return;
 
-                    bool ok = false;
-                    try
-                    {
-                        using (TcpClient c = new TcpClient())
-                        {
-                            IAsyncResult ar = c.BeginConnect(IPAddress.Loopback, 1080, null, null);
-                            if (ar.AsyncWaitHandle.WaitOne(3000))
-                            {
-                                c.EndConnect(ar);
-                                c.ReceiveTimeout = 6000;
-                                c.SendTimeout = 4000;
-                                using (NetworkStream ns = c.GetStream())
-                                {
-                                    ns.Write(new byte[] { 0x05, 0x01, 0x00 }, 0, 3);
-                                    byte[] authResp = new byte[2];
-                                    if (ns.Read(authResp, 0, 2) == 2 && authResp[0] == 0x05 && authResp[1] == 0x00)
-                                    {
-                                        byte[] hostBytes = Encoding.ASCII.GetBytes("authserver.nju.edu.cn");
-                                        byte[] req = new byte[4 + 1 + hostBytes.Length + 2];
-                                        req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x03;
-                                        req[4] = (byte)hostBytes.Length;
-                                        Buffer.BlockCopy(hostBytes, 0, req, 5, hostBytes.Length);
-                                        req[req.Length - 2] = 0x01;
-                                        req[req.Length - 1] = 0xBB;
-                                        ns.Write(req, 0, req.Length);
-
-                                        byte[] rep = new byte[10];
-                                        int n = ns.Read(rep, 0, rep.Length);
-                                        if (n >= 2 && rep[0] == 0x05 && rep[1] == 0x00) ok = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    catch { ok = false; }
+                    int socksPort, httpPort;
+                    EnvDoctor.GetConfiguredPorts(_scriptDir, out socksPort, out httpPort);
+                    int elapsedMs;
+                    string detail;
+                    bool ok = EnvDoctor.TestEndToEndTunnel(socksPort, out elapsedMs, out detail);
 
                     if (ok)
                     {
                         _lastKeepAliveOkTime = DateTime.Now;
-                        Log("[Power] 系统唤醒探活通过：VPN 隧道保持活跃。");
+                        _lastWatchTickTime = DateTime.Now;
+                        Log("[Power] 系统唤醒探活通过：VPN 隧道保持活跃 (" + elapsedMs + " ms)。");
                     }
-                    else if (!_isStopping && IsRunning) TriggerZombieRestart("系统休眠唤醒后隧道探活失败");
+                    else if (!_isStopping && IsRunning)
+                    {
+                        TriggerZombieRestart("系统休眠唤醒后隧道探活失败");
+                    }
                 }
                 catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _resumeProbeInFlight, 0);
+                }
             });
             t.IsBackground = true;
             t.Start();
@@ -2360,9 +4184,20 @@ namespace NjuVpnTray
                 }
             }
 
-            // 登录后自动异步设备授信
-            if (line.IndexOf("Client data saved to", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                line.IndexOf("VPN client started", StringComparison.OrdinalIgnoreCase) >= 0)
+            // 登录后处理：若当前为常规认证模式启动，自动复用新会话无感升级为 L3 双通道；若已处于 L3 双通道则执行设备授信
+            if (line.IndexOf("VPN client started", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if (!_launchedWithL3Resource && !_l3UpgradeAttemptedThisRun && !_isStopping)
+                {
+                    _l3UpgradeAttemptedThisRun = true;
+                    HotSwitchToSmartL3Async(_startGeneration);
+                }
+                else
+                {
+                    AutoTrustDeviceAsync();
+                }
+            }
+            else if (line.IndexOf("Client data saved to", StringComparison.OrdinalIgnoreCase) >= 0 && _launchedWithL3Resource)
             {
                 AutoTrustDeviceAsync();
             }
@@ -2396,11 +4231,27 @@ namespace NjuVpnTray
             return false;
         }
 
+        public bool ShouldSkipAutoTrust(string currentDeviceId, DateTime now)
+        {
+            if (string.IsNullOrEmpty(currentDeviceId)) return false;
+            return string.Equals(_trustedDeviceIdCache, currentDeviceId, StringComparison.OrdinalIgnoreCase) &&
+                   _lastTrustVerifiedTime != DateTime.MinValue &&
+                   (now - _lastTrustVerifiedTime).TotalHours < 12;
+        }
+
         public void AutoTrustDeviceAsync()
         {
+            string devId = "";
+            try { devId = ConfigHelper.Load(_configPath).DeviceId; } catch { }
+
             lock (_trustLock)
             {
                 if (_deviceTrustChecked) return;
+                if (ShouldSkipAutoTrust(devId, DateTime.Now))
+                {
+                    _deviceTrustChecked = true;
+                    return;
+                }
                 _deviceTrustChecked = true;
             }
 
@@ -2446,12 +4297,25 @@ namespace NjuVpnTray
                     p.WaitForExit(10000);
 
                     string result = (output + "\n" + err).Trim();
+                    string devId = "";
+                    try { devId = ConfigHelper.Load(_configPath).DeviceId; } catch { }
+
                     if (result.IndexOf("Device already trusted", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
+                        lock (_trustLock)
+                        {
+                            _trustedDeviceIdCache = devId;
+                            _lastTrustVerifiedTime = DateTime.Now;
+                        }
                         Log("[AutoTrust] 校验通过：当前设备已登记在服务端受信任终端列表中，无需重复登记。");
                     }
                     else if (result.IndexOf("Device trusted successfully", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
+                        lock (_trustLock)
+                        {
+                            _trustedDeviceIdCache = devId;
+                            _lastTrustVerifiedTime = DateTime.Now;
+                        }
                         Log("[AutoTrust] 登记成功：已成功将当前设备登记为服务端受信任终端（已生效免二次认证）！");
                     }
                     else
@@ -2504,6 +4368,9 @@ namespace NjuVpnTray
         public void Stop()
         {
             _isStopping = true;
+            _isPreparingStart = false;
+            _isSwitchingToL3 = false;
+            Interlocked.Increment(ref _startGeneration);
             _isConnected = false;
             _awaitingSms = false;
             lock (_procLock) { KillManagedAndOrphanLocked(); }
@@ -2763,6 +4630,7 @@ namespace NjuVpnTray
         private ModernButton _btnLog;
         private Label _lblMiniLog;
         private ModernButton _btnEnvDoctor;
+        private ModernButton _btnWebVpn;
 
         private bool _lastSmsHighlight;
         private bool _hasEnvAlert;
@@ -2861,17 +4729,37 @@ namespace NjuVpnTray
 
             Label lblSub = new Label
             {
-                Text = "NJU-Connect v2.3.2  ·  aTrust 轻量零驱动通道",
+                Text = "NJU-Connect v2.4.1 · 智能 L3 + 学术库双通道",
                 Left = 75,
                 Top = 50,
-                Width = 260,
+                Width = 192,
                 Height = 20,
-                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular),
+                Font = new Font("Microsoft YaHei UI", 8.2f, FontStyle.Regular),
                 ForeColor = Color.FromArgb(230, 214, 248),
                 BackColor = Color.Transparent
             };
             lblSub.MouseDown += OnDragWindowMouseDown;
             _headerPanel.Controls.Add(lblSub);
+
+            // 品牌区右缘快捷胶囊按钮：WebVPN 免踢直达 + 环境体检
+            _btnWebVpn = new ModernButton
+            {
+                Text = "WebVPN",
+                Left = ClientSize.Width - 172,
+                Top = 46,
+                Width = 70,
+                Height = 24,
+                CornerRadius = 12,
+                NormalColor = Color.FromArgb(124, 58, 237),
+                HoverColor = Color.FromArgb(147, 51, 234),
+                PressedColor = Color.FromArgb(91, 33, 182),
+                ForeColor = Color.White,
+                Font = new Font("Microsoft YaHei UI", 7.8f, FontStyle.Bold)
+            };
+            _btnWebVpn.Click += (s, e) => _app.OpenWebVpnPortalAsync();
+            ToolTip webVpnTip = new ToolTip();
+            webVpnTip.SetToolTip(_btnWebVpn, "复用当前会话免踢打开南大 WebVPN 门户（零踢出、零改规则）");
+            _headerPanel.Controls.Add(_btnWebVpn);
 
             // 品牌区右缘精致「环境体检」快捷胶囊按钮
             _btnEnvDoctor = new ModernButton
@@ -3477,6 +5365,11 @@ namespace NjuVpnTray
 
         public void RefreshDashboardState(bool connected, bool alive, bool awaitingSms, bool clashRunning, string ip, string latency, DateTime lastKeepAlive, string[] recentLogs, bool downloadingCore, string downloadStatusText, string authErrorTitle, string authErrorSummary)
         {
+            RefreshDashboardState(connected, alive, awaitingSms, clashRunning, ip, latency, lastKeepAlive, recentLogs, downloadingCore, downloadStatusText, authErrorTitle, authErrorSummary, false);
+        }
+
+        public void RefreshDashboardState(bool connected, bool alive, bool awaitingSms, bool clashRunning, string ip, string latency, DateTime lastKeepAlive, string[] recentLogs, bool downloadingCore, string downloadStatusText, string authErrorTitle, string authErrorSummary, bool isL3DualChannel)
+        {
             if (IsDisposed) return;
 
             // 状态胶囊更新
@@ -3501,7 +5394,7 @@ namespace NjuVpnTray
                 _lblStatusDot.ForeColor = Color.FromArgb(22, 163, 74);
                 _lblStatusText.Text = "已连接 · 畅通";
                 _lblStatusText.ForeColor = Color.FromArgb(21, 128, 61);
-                string modeTag = clashRunning ? "Clash协同" : "PAC接管";
+                string modeTag = (isL3DualChannel ? "L3 · " : "") + (clashRunning ? "Clash协同" : "PAC接管");
                 string ipTag = string.IsNullOrEmpty(ip) ? ":1080" : ip;
                 string kaTag = lastKeepAlive != DateTime.MinValue ? (" · " + lastKeepAlive.ToString("HH:mm:ss")) : "";
                 _lblMetaInfo.Text = ipTag + " · " + modeTag + kaTag;
@@ -4131,6 +6024,9 @@ namespace NjuVpnTray
         private bool _uiConnected;
         private bool _userDisconnected;
         private bool _clashRunning;
+        private bool _clashInitChecked;
+        private int _clashOfflineStreak;
+        private const int ClashOfflineDebounceCount = 3; // 连续 3 次 (约 18s) 确认 Clash 离线再接管 PAC，防止关机/热重载闪烁改写注册表
         private int _offlineTicks;
         private int _clashCheckTicks = 3;
 
@@ -4153,19 +6049,21 @@ namespace NjuVpnTray
             _iconDisconnected = LoadOrCreateIcon(Path.Combine(scriptDir, "tray_disconnected.ico"), _grayColor, "N");
 
             _vpn = new VpnController(scriptDir, _coreExePath, _configPath, _logPath);
+            SmartL3ResourceManager.EnsureAcademicRulesSyncedFromDisk(scriptDir, msg => _vpn.Log(msg));
             _pac = new PacServer(_pacFilePath, msg => _vpn.Log(msg));
 
             _dashboard = new MainDashboardForm(this, scriptDir, _configPath);
             _vpn.SmsRequested += notice => _dashboard.FocusSmsPrompt(notice);
             _vpn.AuthFatalError += (title, summary, detail) =>
             {
-                // 立即熔断看门狗，杜绝任何自动重试把账号撞锁
+                // 立即熔断看门狗，杜绝任何自动重试把账号撞锁，并同步将 Clash 切回 DIRECT 避免校内公网站点黑洞
                 _userDisconnected = true;
                 _offlineTicks = 0;
                 ThreadPool.QueueUserWorkItem(_ =>
                 {
                     try { _vpn.Stop(); } catch { }
                     try { _pac.SyncSystemProxy(false, _clashRunning); } catch { }
+                    try { ClashAutoSync.TrySetNjuGroup(false, msg => _vpn.Log(msg)); } catch { }
                 });
                 ShowBalloon("南京大学 VPN - " + title, summary, ToolTipIcon.Error);
                 _dashboard.ShowAuthError(title, summary, detail);
@@ -4202,6 +6100,10 @@ namespace NjuVpnTray
             ToolStripMenuItem itemTrust = new ToolStripMenuItem("检查/登记受信任设备 (trust-device)");
             itemTrust.Click += (s, e) => CheckTrustDeviceAsync();
             _menu.Items.Add(itemTrust);
+
+            ToolStripMenuItem itemWebVpn = new ToolStripMenuItem("免踢打开 WebVPN 门户 (复用会话)...");
+            itemWebVpn.Click += (s, e) => OpenWebVpnPortalAsync();
+            _menu.Items.Add(itemWebVpn);
 
             ToolStripMenuItem itemDoctor = new ToolStripMenuItem("环境体检与一键修复...");
             itemDoctor.Click += (s, e) => OpenEnvDoctor();
@@ -4282,7 +6184,7 @@ namespace NjuVpnTray
             }
             else
             {
-                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.3.2 已在后台静默启动，正在建立隧道...", ToolTipIcon.Info);
+                ShowBalloon("南京大学校园网 VPN", "托盘助手 v2.4.1 已在后台静默启动，正在建立智能双通道...", ToolTipIcon.Info);
             }
 
             // 启动后台静默环境哨兵（零打扰，仅发现高危隐患时提示并更新角标）
@@ -4608,6 +6510,10 @@ namespace NjuVpnTray
             _offlineTicks = 0;
             _vpn.Stop();
             _pac.SyncSystemProxy(false, _clashRunning);
+            if (isManual)
+            {
+                ClashAutoSync.TrySetNjuGroupAsync(false, msg => _vpn.Log(msg));
+            }
             UpdateTrayDisconnected();
         }
 
@@ -4625,6 +6531,30 @@ namespace NjuVpnTray
             _vpn.Log("[GUI] 用户触发重新连接 VPN...");
             StopVpnInternal(false);
             StartVpnInternal();
+        }
+
+        public void OpenWebVpnPortalAsync()
+        {
+            ShowBalloon("南京大学 WebVPN", "正在复用当前会话无感开启 WebVPN（不会踢出桌面 VPN）...", ToolTipIcon.Info);
+            WebVpnLauncher.OpenWebVpnPortalAsync(
+                _scriptDir,
+                _configPath,
+                "https://vpn.nju.edu.cn/portal/",
+                msg => _vpn.Log(msg),
+                err =>
+                {
+                    try
+                    {
+                        if (_dashboard != null && !_dashboard.IsDisposed)
+                        {
+                            _dashboard.BeginInvoke(new Action(() =>
+                            {
+                                MessageBox.Show(_dashboard, err, "免踢 WebVPN 启动提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }));
+                        }
+                    }
+                    catch { }
+                });
         }
 
         public void CheckTrustDeviceAsync()
@@ -4658,6 +6588,8 @@ namespace NjuVpnTray
                 _itemToggle.Text = "断开 VPN";
                 ShowBalloon("南京大学校园网 VPN", "已连接成功！\n代理端口: 1080 (SOCKS5) / 1081 (HTTP)", ToolTipIcon.Info);
                 RunPostConnectLoopbackCheckAsync();
+                ClashAutoSync.TrySetNjuGroupAsync(true, msg => _vpn.Log(msg));
+                ClashAutoSync.TryRefreshRuleProviderAsync("nju-academic", msg => _vpn.Log(msg));
             }
         }
 
@@ -4685,6 +6617,7 @@ namespace NjuVpnTray
 
         private void OnTimerTick(object sender, EventArgs e)
         {
+            if (_exiting || Environment.HasShutdownStarted) return;
             try
             {
                 bool connected = _vpn.IsConnected;
@@ -4723,13 +6656,36 @@ namespace NjuVpnTray
                     }
                 }
 
-                // 每 6 秒探测一次 Clash(7897) 端口并同步 PAC 注册表状态
+                // 每 6 秒探测一次 Clash(7897) 端口并同步 PAC 注册表状态（内置 18s 离线去抖，防关机/Clash 重载闪烁接管）
                 _clashCheckTicks++;
                 if (_clashCheckTicks >= 4)
                 {
                     _clashCheckTicks = 0;
-                    _clashRunning = Win32Native.TestLocalPortOpen(7897, 80);
-                    _pac.SyncSystemProxy(connected, _clashRunning);
+                    bool prevClashRunning = _clashRunning;
+                    bool portNow = Win32Native.TestLocalPortOpen(7897, 80);
+                    if (portNow)
+                    {
+                        _clashOfflineStreak = 0;
+                        _clashRunning = true;
+                        if (_clashInitChecked && !prevClashRunning && connected)
+                        {
+                            ClashAutoSync.TrySetNjuGroupAsync(true, msg => _vpn.Log(msg));
+                            ClashAutoSync.TryRefreshRuleProviderAsync("nju-academic", msg => _vpn.Log(msg));
+                        }
+                    }
+                    else
+                    {
+                        _clashOfflineStreak++;
+                        if (!_clashInitChecked || _clashOfflineStreak >= ClashOfflineDebounceCount)
+                        {
+                            _clashRunning = false;
+                        }
+                    }
+                    _clashInitChecked = true;
+                    if (!_exiting && !Environment.HasShutdownStarted)
+                    {
+                        _pac.SyncSystemProxy(connected, _clashRunning);
+                    }
                 }
 
                 if (_clashRunning) _itemMode.Text = "分流: 智能协同 (Clash 主导)";
@@ -4770,7 +6726,8 @@ namespace NjuVpnTray
                     _isDownloadingCore,
                     _downloadStatusText,
                     _vpn.LastAuthErrorTitle,
-                    _vpn.LastAuthErrorSummary
+                    _vpn.LastAuthErrorSummary,
+                    _vpn.IsL3DualChannel
                 );
             }
             catch (Exception ex)
@@ -4781,6 +6738,11 @@ namespace NjuVpnTray
 
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
+            if (e.Mode == PowerModes.Suspend)
+            {
+                _vpn.NotifySystemSuspend();
+                return;
+            }
             if (e.Mode == PowerModes.Resume && !_userDisconnected && !_vpn.AuthFatalBlocked)
             {
                 _vpn.NotifySystemResume();
@@ -4796,6 +6758,8 @@ namespace NjuVpnTray
 
         private void OnSessionEnding(object sender, SessionEndingEventArgs e)
         {
+            _exiting = true;
+            try { if (_timer != null) _timer.Stop(); } catch { }
             CleanupBeforeExit();
         }
 
@@ -4807,6 +6771,7 @@ namespace NjuVpnTray
             try { _timer.Stop(); _timer.Dispose(); } catch { }
             try { _vpn.Dispose(); } catch { }
             try { _pac.Dispose(); } catch { }
+            try { ClashAutoSync.TrySetNjuGroup(false, null); } catch { }
             try { if (_doctorForm != null && !_doctorForm.IsDisposed) _doctorForm.Close(); } catch { }
             try { if (_dashboard != null && !_dashboard.IsDisposed) _dashboard.Close(); } catch { }
             try { _notifyIcon.Visible = false; _notifyIcon.Dispose(); } catch { }

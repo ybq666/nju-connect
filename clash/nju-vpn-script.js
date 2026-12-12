@@ -30,7 +30,18 @@ function main(config, profileName) {
     }
   }
 
-  // 4. 注入置顶分流规则
+  // 4. 注入动态学术数据库规则集（由 NjuVpnTray 1082 端口根据服务端 clientResource 自动清洗去重提供）
+  if (!config['rule-providers']) config['rule-providers'] = {};
+  config['rule-providers']['nju-academic'] = {
+    type: 'http',
+    behavior: 'classical',
+    url: 'http://127.0.0.1:1082/academic-rules.yaml',
+    path: './ruleset/nju-academic-rules.yaml',
+    proxy: 'DIRECT',
+    interval: 86400
+  };
+
+  // 5. 注入置顶分流规则
   if (!config.rules) config.rules = [];
 
   // ★ 核心防回环规则（必须位于规则最顶部）：
@@ -40,30 +51,33 @@ function main(config, profileName) {
     'PROCESS-NAME,NjuVpnTray.exe,DIRECT'
   ];
 
-  // 南大校内外精细分流规则
+  // 南大校内外精细分流规则（配合 NjuVpnTray v2.4.1+ 智能 L3 + 学术库双通道）
   const njuRules = [
-    // 4.1 网关自身与已公网开放的门户/教学系统直连，节省隧道带宽并防止回环
+    // 5.1 网关自身、WebVPN 泛域名及托管在公网云邮的南大邮箱直连，节省隧道带宽并严防回环与绕路
     'DOMAIN,ztna.nju.edu.cn,DIRECT',
     'DOMAIN,vpn.nju.edu.cn,DIRECT',
+    'DOMAIN,mail.nju.edu.cn,DIRECT',
+    'DOMAIN-SUFFIX,atrust.nju.edu.cn,DIRECT',
     'IP-CIDR,219.219.118.0/24,DIRECT',
-    'DOMAIN-KEYWORD,lms,DIRECT',
-    'DOMAIN,www.nju.edu.cn,DIRECT',
-    'DOMAIN,jw.nju.edu.cn,DIRECT',
-    'DOMAIN,grawww.nju.edu.cn,DIRECT',
-    'DOMAIN,news.nju.edu.cn,DIRECT',
-    'DOMAIN,admission.nju.edu.cn,DIRECT',
 
-    // 4.2 校内私有网段、限制公网访问的教学平台与核心 IP 池 -> 走「南京大学」策略组
+    // 5.2 校内私有网段、限制公网访问的教学平台与全量官方校内 IP 池 -> 走「南京大学」策略组（L3 双通道）
     'DOMAIN-KEYWORD,selearning,南京大学',
     'IP-CIDR,202.119.32.0/19,南京大学,no-resolve',
     'IP-CIDR,172.16.0.0/12,南京大学,no-resolve',
     'IP-CIDR,10.0.0.0/8,南京大学,no-resolve',
     'IP-CIDR,210.28.0.0/16,南京大学,no-resolve',
+    'IP-CIDR,210.29.240.0/20,南京大学,no-resolve',
     'IP-CIDR,114.212.0.0/16,南京大学,no-resolve',
     'IP-CIDR,219.219.112.0/20,南京大学,no-resolve',
+    'IP-CIDR,58.192.32.0/20,南京大学,no-resolve',
+    'IP-CIDR,58.192.48.0/21,南京大学,no-resolve',
+    'IP-CIDR,58.193.224.0/19,南京大学,no-resolve',
+    'IP-CIDR,180.209.0.0/20,南京大学,no-resolve',
+    'IP-CIDR,202.38.2.0/23,南京大学,no-resolve',
 
-    // 4.3 其余校内域名兜底 -> 走「南京大学」策略组
-    'DOMAIN-SUFFIX,nju.edu.cn,南京大学'
+    // 5.3 其余校内域名与南大图书馆校外学术数据库（知网/万方/IEEE/ScienceDirect/Springer 等）-> 走「南京大学」策略组
+    'DOMAIN-SUFFIX,nju.edu.cn,南京大学',
+    'RULE-SET,nju-academic,南京大学'
   ];
 
   const rulesToPrepend = vpnAntiLoopRules.concat(njuRules);

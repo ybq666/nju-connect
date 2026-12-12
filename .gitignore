@@ -1,7 +1,12 @@
-# 敏感凭证、会话缓存与运行态日志（严禁提交！）
+# 敏感凭证、会话缓存、动态资源表与运行态日志（严禁提交！）
 config.toml
 client_data.json
 client_data.json.*
+.webvpn_profile/
+resource_l3.json
+resource_l3.json.*
+nju-academic-rules.yaml
+nju-academic-rules.yaml.*
 *.log
 *.log.*
 *.bak

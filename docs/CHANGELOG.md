@@ -1,5 +1,43 @@
 # 更新日志 (Changelog)
 
+## v2.4.1 (2026-12-12)
+
+### 新增与全面稳定性加固（学术数据库全自动分流 + 休眠/关机/熔断边界修复）
+- **南大图书馆校外学术数据库全自动分流联动 (`AcademicRuleExporter`)**：
+  - `SmartL3ResourceManager` 在生成 `resource_l3.json` 的同时，自动从服务端 250+ 校外学术资源中提取纯净学术域名（知网、万方、维普、读秀、IEEE、ACM、ScienceDirect/Elsevier、Springer、Nature、Wiley、Web of Science 等），内置严格黑名单自动剔除 Google/Cloudflare/通用开源 CDN/广告埋点/百度网盘/`arxiv.org` 等非授权基础设施并做后缀去重，导出为 `nju-academic-rules.yaml`；
+  - 内置 `127.0.0.1:1082` HTTP 服务新增 `/academic-rules.yaml` 端点（含内置精选规则兜底，永不 404），并同步在 `/proxy.pac` 动态合并学术库匹配逻辑，让 Clash 与纯 PAC 用户均可无感直享南大校内机构论文下载权限；
+  - `ClashAutoSync` 新增 `TryRefreshRuleProvider` 命名管道热刷新能力，资源表更新后自动调用 `PUT /providers/rules/nju-academic` 零重载生效；`EnvDoctor` 一键注入 Clash 脚本时同步预置初始 `ruleset/nju-academic-rules.yaml` 缓存防止首次冷启动报错。
+- **全量官方校内 IP 段对齐与邮箱去绕路**：
+  - 对照南大官方「校内全量地址」，在 `clash/nju-vpn-script.js`、`nju.pac` 与内置兜底模板中补齐 `58.192.32.0/20`、`58.192.48.0/21`、`58.193.224.0/19`、`180.209.0.0/20`、`210.29.240.0/20`、`202.38.2.0/23` 等 6 个官方校内网段；
+  - 将托管于腾讯企业邮的 `mail.nju.edu.cn` 置顶直连，彻底消除先走 `1080` 再绕回公网 TUN 的双重绕路延迟。
+- **彻底修复休眠唤醒心跳静默抢跑误杀**：
+  - 新增 `PowerModes.Suspend` 挂起状态暂停检测，并在 `CheckKeepAliveSilence` 中引入定时器时钟跳跃检测（`>= 15s` 或时钟回拨），根治系统休眠唤醒瞬间 WinForms 定时器比 `PowerModes.Resume` 早 1–2 秒触发导致强杀活隧道（`ExitCode=-1`）的问题；`ProbeAfterResumeAsync` 同步增加原子防重入锁与动态配置端口支持。
+- **修复关机/Clash 重载时的 PAC 闪烁接管竞态与 Clash 联动盲区**：
+  - `TrayAppContext` 对 Clash 离线接管 PAC 新增连续 3 次（18 秒）去抖，并在 `Environment.HasShutdownStarted` / `SessionEnding` 关机窗口严禁写入系统代理注册表；
+  - `AuthGuard` / `KickGuard` 触发熔断离线时自动调用 `ClashAutoSync` 将「南京大学」策略组切回 `DIRECT`，杜绝可直连校内网站报 502；监测到 Clash 晚于托盘启动或中途重启恢复在线时自动补发策略组与规则集同步；
+  - `Win32Native.SendNamedPipeHttp` 引入 `CancelIoEx` 硬超时保护，杜绝命名管道挂起阻塞关机。
+- **重连性能与工程安全优化**：
+  - `SmartL3ResourceManager` 精准区分「网关网络不可达/超时」与「会话过期」，公网断网期间跳过无效核心重登直接进入阶梯退避；
+  - 同 `device_id` 确认授信后 12 小时内自动重连不再重复拉起外部 `-trust-device` 子进程（托盘手动校验仍实时执行）；
+  - `.gitignore` 补全忽略 `.webvpn_profile/`、`resource_l3.json*` 与 `nju-academic-rules.yaml*`，严防浏览器隔离会话凭证误提交。
+
+---
+
+## v2.4.0 (2026-12-07)
+
+### 重大架构升级（智能 L3 双通道 + Clash 策略自动联动 + WebVPN 免踢直达）
+- **智能「校内全量 L3 + 学术数据库 TCP」双通道 (`SmartL3ResourceManager`)**：
+  - 彻底解决南大 aTrust 网关在 TCP Tunnel 模式下拒绝部分校内服务器（如 `selearning.nju.edu.cn`、`www.nju.edu.cn`、`jw.nju.edu.cn` 等 `202.119.32.x` 报错 `tcp tunnel connection not allowed`），导致网站维护期间既无法公网直连（483 拦截）也无法走 VPN 代理的问题；
+  - 保留原版上游 `zju-connect.exe v1.3.1` 零改动，由托盘在连接阶段自动拉取服务端 `clientResource` 并做智能分治清洗：为「校内全量地址」与内网 DNS 启用 L3 通道 (`enableTCPPrefL3: true`)，同时剔除外部数据库条目中与之重叠的校内静态 IP 项，保留知网等纯域名校外学术数据库继续走 TCP Tunnel；
+  - 已登录会话可直接以 `--sid` + `--resource-file` 一步秒开双通道；首次登录或租期过期重登完成 `Client data saved` 后自动在 1 秒内以同一 `sid` 无感热升级，不触发二次短信、不自踢、零切换冲突。
+- **Clash 策略组自动双向联动 (`ClashAutoSync`)**：
+  - `clash/nju-vpn-script.js` 与 `nju.pac` 统一将全部 `*.nju.edu.cn` 与 `202.119.32.0/19` 路由至 L3 通道（仅留网关与 `*.atrust.nju.edu.cn` 直连防回环），校内任意站点无论正常或维护期均可原域名无感直达；
+  - 托盘通过 Clash Verge / Mihomo 命名管道或本地控制器，在 VPN 连上时自动将「南京大学」策略组切为 `南京大学VPN`，并在手动断开 VPN 或退出托盘时自动切回 `DIRECT`。
+- **内置「WebVPN 免踢入口」(`WebVpnLauncher`)**：
+  - 主界面顶部与托盘右键菜单新增 `WebVPN` 免踢入口；点击即可将 `client_data.json` 中活跃的 `sid` 会话注入隔离 Edge 窗口直达 `https://vpn.nju.edu.cn/portal/`，与桌面 `zju-connect` 隧道完美共存、彻底告别网页登录互踢。
+
+---
+
 ## v2.3.2 (2026-12-02)
 
 ### 新增与重要优化（跨设备互踢防护 + 体检日志去噪）
